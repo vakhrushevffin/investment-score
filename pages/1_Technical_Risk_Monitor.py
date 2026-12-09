@@ -16,9 +16,14 @@ EXPLAIN=[
  'SPY ниже собственной SMA200',
 ]
 
-@st.cache_data(show_spinner='Расчёт индикаторов…')
+def archive_compression(payload):
+    return 'gzip' if payload.startswith(b'\x1f\x8b') else None
+
+
+@st.cache_data(max_entries=1, show_spinner='Расчёт индикаторов…')
 def calculate(csv_bytes):
-    raw=pd.read_csv(io.BytesIO(csv_bytes),parse_dates=['date'])
+    raw=pd.read_csv(io.BytesIO(csv_bytes),compression=archive_compression(csv_bytes),parse_dates=['date'],
+                    usecols=lambda field: field in {'date','ticker','open','high','low','close','adj_close'})
     needed={'date','ticker','open','high','low','close','adj_close'}
     if not needed.issubset(raw): raise ValueError(f'Нет столбцов: {sorted(needed-set(raw))}')
     raw=raw.sort_values(['ticker','date']).drop_duplicates(['ticker','date'],keep='last')
@@ -38,7 +43,9 @@ def calculate(csv_bytes):
     macd=ema12-ema26; macdsig=macd.ewm(span=9,adjust=False,min_periods=9).mean()
     up=h.diff(); down=-l.diff()
     plus=up.where((up>down)&(up>0),0);minus=down.where((down>up)&(down>0),0)
-    tr=pd.concat([(h-l).stack(),(h-c.shift()).abs().stack(),(l-c.shift()).abs().stack()],axis=1).max(axis=1).unstack().reindex_like(c)
+    prev=c.shift()
+    # fmax preserves finite values when one component is absent, like skipna max.
+    tr=np.fmax(np.fmax(h-l,(h-prev).abs()),(l-prev).abs())
     atr=tr.ewm(alpha=1/14,adjust=False,min_periods=14).mean()
     pdi=plus.ewm(alpha=1/14,adjust=False,min_periods=14).mean()/atr
     mdi=minus.ewm(alpha=1/14,adjust=False,min_periods=14).mean()/atr
@@ -49,13 +56,12 @@ def calculate(csv_bytes):
     reds=sum(f.astype(float) for f in flags).where(valid)
     # Three state risk interpretation; 4+ is risk warning, not validated sell instruction.
     state=pd.DataFrame(np.where(reds>=4,'КРАСНЫЙ',np.where(reds>=3,'ЖЁЛТЫЙ','ЗЕЛЁНЫЙ')),index=reds.index,columns=reds.columns).where(valid,'НЕТ ДАННЫХ')
-    return raw,c,reds,state,votes,ma200
+    return raw.groupby("ticker").date.max(),c,reds,state,votes,ma200
 
 # Streamlit multipage: main app controls page configuration
 st.title('Technical Risk Monitor')
 st.caption('Исследовательский монитор рисков • исторические сигналы • без исполнения сделок')
 from pathlib import Path
-import gzip
 from datetime import date
 
 archive = Path(__file__).resolve().parents[1] / 'data' / 'daily_prices.csv.gz'
@@ -66,11 +72,11 @@ if upload is not None:
  csv_bytes=upload.getvalue()
  source='Загруженный CSV'
 elif archive.exists():
- with gzip.open(archive,'rb') as f: csv_bytes=f.read()
+ csv_bytes=archive.read_bytes()
  source='Встроенный исторический архив'
 else:
  st.error('Нет встроенного архива. Загрузите CSV в разделе источника котировок.');st.stop()
-try: raw,c,reds,state,votes,ma200=calculate(csv_bytes)
+try: latest_dates,c,reds,state,votes,ma200=calculate(csv_bytes)
 except Exception as e:
  st.error(f'Не удалось обработать данные: {e}');st.stop()
 from scripts.update_data import registry
@@ -84,21 +90,16 @@ c=c[selected];reds=reds[selected];state=state[selected];ma200=ma200[selected]
 last=c.index.max(); st.caption(f'Источник: {source} · Последняя дата: {last:%d.%m.%Y} · {len(c.columns)} акций · исторические данные, не онлайн-сигналы')
 if (pd.Timestamp.today().normalize()-last).days>7: st.warning('Котировки старше 7 календарных дней. Сигналы нельзя использовать как актуальные.')
 latest=state.loc[last];lastred=reds.loc[last]
-watch=list(c.columns)
-summary=pd.DataFrame({'Тикер':watch,'Режим':[latest[t] for t in watch],'Красных из 7':[int(lastred[t]) if pd.notna(lastred[t]) else None for t in watch], 'Закрытие':[float(c.loc[last,t]) if pd.notna(c.loc[last,t]) else None for t in watch], 'Дата цены':[raw.loc[raw.ticker.eq(t),'date'].max().date().isoformat() if raw.ticker.eq(t).any() else None for t in watch]})
+watch=st.multiselect('Акции для наблюдения',list(c.columns),default=list(c.columns))
+if not watch:st.stop()
+summary=pd.DataFrame({'Тикер':watch,'Режим':[latest[t] for t in watch],'Красных из 7':[int(lastred[t]) if pd.notna(lastred[t]) else None for t in watch], 'Закрытие':[float(c.loc[last,t]) if pd.notna(c.loc[last,t]) else None for t in watch], 'Дата цены':[latest_dates[t].date().isoformat() for t in watch]})
 col1,col2,col3=st.columns(3)
 col1.metric('Красных акций',int((summary['Режим']=='КРАСНЫЙ').sum()))
 col2.metric('Жёлтых акций',int((summary['Режим']=='ЖЁЛТЫЙ').sum()))
 col3.metric('Зелёных акций',int((summary['Режим']=='ЗЕЛЁНЫЙ').sum()))
 st.subheader('Сводка наблюдения')
-status_filter=st.radio('Фильтр по статусу', ['Все', '🔴 Красные', '🟡 Жёлтые', '🟢 Зелёные'], horizontal=True, key='technical_status_filter')
-status_map={'🔴 Красные':'КРАСНЫЙ','🟡 Жёлтые':'ЖЁЛТЫЙ','🟢 Зелёные':'ЗЕЛЁНЫЙ'}
-filtered_summary=summary if status_filter=='Все' else summary.loc[summary['Режим'].eq(status_map[status_filter])]
-st.caption(f'Показано: {len(filtered_summary)} из {len(summary)}')
-if filtered_summary.empty:
- st.info('Нет акций с выбранным статусом.')
-st.dataframe(filtered_summary,hide_index=True,use_container_width=True)
-st.download_button('Экспорт сводки CSV',filtered_summary.to_csv(index=False).encode('utf-8-sig'),file_name='technical_risk_summary.csv',mime='text/csv')
+st.dataframe(summary,hide_index=True,use_container_width=True)
+st.download_button('Экспорт сводки CSV',summary.to_csv(index=False).encode('utf-8-sig'),file_name='technical_risk_summary.csv',mime='text/csv')
 st.subheader('Карточка акции')
 ticker=st.selectbox('Тикер',watch)
 day=st.date_input('Дата анализа',value=last.date(),min_value=c.index.min().date(),max_value=last.date())
@@ -135,3 +136,15 @@ yellowweight=sum(w for t,w in weights.items() if state.loc[d,t]=='ЖЁЛТЫЙ')
 st.metric('Доля капитала под красными сигналами',f'{redweight:.1f}%')
 st.metric('Доля капитала под жёлтыми сигналами',f'{yellowweight:.1f}%')
 st.caption('Сигналы коррелируют: семь голосов не равны семи независимым источникам. Историческая эффективность сигналов требует отдельной валидации; сегодняшняя вселенная акций создаёт survivorship bias.')
+
+from engine.research_instruments import RESEARCH
+from engine.sma_strategy_ui import render as render_sma_monitor
+
+@st.cache_data(max_entries=1, show_spinner=False)
+def research_bars(csv_bytes):
+    parts = (chunk.loc[chunk.ticker.eq(RESEARCH)]
+             for chunk in pd.read_csv(io.BytesIO(csv_bytes), compression=archive_compression(csv_bytes), chunksize=100_000))
+    return pd.concat(parts, ignore_index=True)
+
+render_sma_monitor(research_bars(csv_bytes), RESEARCH, source,
+                   archive.with_name('sma_strategy_ledger.jsonl'), published=upload is None)
