@@ -8,15 +8,22 @@ from pathlib import Path
 
 import pandas as pd
 import numpy as np
-from reconcile_prices import normalize, reconcile, same, NUM as RECON_NUM
+if __package__:
+    from .reconcile_prices import normalize, reconcile, same, NUM as RECON_NUM
+else:
+    from reconcile_prices import normalize, reconcile, same, NUM as RECON_NUM
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from engine.research_instruments import BENCHMARK, PRICE_ONLY
+
 COLS = ['date', 'ticker', 'open', 'high', 'low', 'close', 'adj_close', 'volume']
 NUM = ['open', 'high', 'low', 'close', 'adj_close', 'volume']
 ACTION_FIELDS = ['dividends', 'splits', 'capital_gains']
 
 
-def registry_symbols(path):
+def registry_symbols(path, research=False):
     r = pd.read_csv(path, dtype={'ticker': 'string'})
     required = {'ticker', 'enabled', 'technical_enabled'}
     if not required.issubset(r.columns):
@@ -27,9 +34,11 @@ def registry_symbols(path):
     for c in ('enabled', 'technical_enabled'):
         r[c] = r[c].astype(str).str.strip().str.lower().isin(('true', '1', 'yes'))
     stocks = r.loc[r.enabled & r.technical_enabled, 'ticker'].tolist()
-    if not 1 <= len(stocks) <= 1000 or 'SPY' in stocks:
+    if research:
+        stocks = [ticker for ticker in stocks if ticker not in PRICE_ONLY]
+    if not 1 <= len(stocks) <= 1000 or BENCHMARK in stocks:
         raise ValueError('Expected 1–1000 active stocks excluding SPY')
-    return sorted(stocks + ['SPY'])
+    return sorted(set(stocks) | (PRICE_ONLY if research else {BENCHMARK}))
 
 
 def archive_coverage(requested, old):
@@ -114,16 +123,27 @@ def fetch_one(ticker, start):
     return normalize(x)
 
 
-def run(registry, archive, output, lookback_days, max_stale_days, fetch=fetch_one):
+def run(registry, archive, output, lookback_days, max_stale_days, fetch=fetch_one, *, research=False, now=None):
     output.mkdir(parents=True, exist_ok=True)
     (output / 'candidate_daily_prices.csv.gz').unlink(missing_ok=True)
     summary = {'result': 'FAIL', 'mode': 'DRY_RUN', 'baseline_unchanged': True}
     checks, errors, volume_notes = [], [], []
     try:
         old = load_archive(archive)
-        symbols, pending = archive_coverage(registry_symbols(registry), old)
+        symbols, pending = archive_coverage(registry_symbols(registry, research), old)
         summary['pending_bootstrap'] = pending
-        today = dt.datetime.now(dt.timezone.utc).date()
+        if research and PRICE_ONLY.intersection(pending):
+            raise ValueError('Mandatory instruments missing from baseline')
+        if research:
+            from engine.research_freshness import session_state
+            provider = fetch
+            clock = pd.Timestamp.now(tz="UTC") if now is None else pd.Timestamp(now)
+
+            def fetch(ticker, start):
+                live = normalize(provider(ticker, start))
+                cutoff, _, _ = session_state(None, clock)
+                return live.loc[live.date <= cutoff].copy()
+        today = clock.date() if research else dt.datetime.now(dt.timezone.utc).date()
         # Download overlapping recent history, including holidays/weekends.
         start = min(today - dt.timedelta(days=lookback_days), old.date.max().date() - dt.timedelta(days=14)).isoformat()
         additions = []
@@ -132,7 +152,8 @@ def run(registry, archive, output, lookback_days, max_stale_days, fetch=fetch_on
             old_t = old.loc[old.ticker.eq(ticker)]
             row = {'ticker': ticker, 'status': 'FAIL', 'appended_rows': 0}
             try:
-                live = normalize(fetch(ticker, start))
+                ticker_start = min(start, (old_t.date.max() - pd.Timedelta(days=14)).date().isoformat()) if research else start
+                live = normalize(fetch(ticker, ticker_start))
                 check_prices(live, ticker, [ticker])
                 newest = live.date.max()
                 if newest.date() > today or (today-newest.date()).days > max_stale_days:
@@ -142,7 +163,13 @@ def run(registry, archive, output, lookback_days, max_stale_days, fetch=fetch_on
                 expected = old_t[old_t.date>=live.date.min()]
                 if set(expected.date)!=set(live.loc[live.date<=old_t.date.max(),'date']): raise ValueError('Historical session mismatch')
                 fresh=live[live.date>old_t.date.max()]
+                if research:
+                    cutoff, expected_fresh, status = session_state(old_t.date.max(), clock)
+                    if status == 'UNVERIFIED' or newest != cutoff or set(fresh.date) != set(expected_fresh):
+                        raise ValueError('Incomplete or unexpected completed sessions')
                 event=(fresh[ACTION_FIELDS]!=0).any().any()
+                if research:
+                    event |= any(not same(overlap[c+'_base'].fillna(0), overlap[c+'_live']) for c in ACTION_FIELDS)
                 for d,base_v,live_v in zip(overlap.date,overlap.volume_base,overlap.volume_live):
                     if base_v!=live_v: volume_notes.append({'ticker':ticker,'date':str(d.date()),'baseline_volume':float(base_v),'provider_volume':float(live_v)})
                 changed=any(not same(overlap[c+'_base'],overlap[c+'_live'],rtol=5e-5 if c=='adj_close' else 2e-5) for c in NUM if c!='volume')

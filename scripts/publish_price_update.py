@@ -1,7 +1,12 @@
 """Validate a staged price archive; preserve original CSV cells on publication."""
 import argparse
 import shutil
-from reconcile_prices import normalize, reconcile, same
+if __package__:
+    from .reconcile_prices import normalize, reconcile, same
+    from . import safe_price_update as safe
+else:
+    from reconcile_prices import normalize, reconcile, same
+    import safe_price_update as safe
 import csv
 import gzip
 import hashlib
@@ -10,7 +15,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import exchange_calendars as xc
-from safe_price_update import registry_symbols, archive_coverage, load_archive, fetch_one, check_prices, NUM, ACTION_FIELDS
+registry_symbols, archive_coverage, load_archive = safe.registry_symbols, safe.archive_coverage, safe.load_archive
+fetch_one, check_prices, NUM, ACTION_FIELDS = safe.fetch_one, safe.check_prices, safe.NUM, safe.ACTION_FIELDS
 
 
 def digest(path):
@@ -34,13 +40,13 @@ def compare_reconciled(verified, proposed, ticker, diagnostics):
     require(ok,f'{ticker}: reconciled adj_close mismatch; max absolute={delta.max():.9g}, max relative={relative.max():.9g}')
 
 
-def validate(archive, registry, report, expected_hash, now=None, fetch=fetch_one):
+def validate(archive, registry, report, expected_hash, now=None, fetch=fetch_one, *, research=False):
     require(digest(archive) == expected_hash, 'Baseline hash changed')
     (report / 'publish_daily_prices.csv.gz').unlink(missing_ok=True)
     summary = json.loads((report / 'summary.json').read_text())
     candidate = report / 'candidate_daily_prices.csv.gz'
     old, new = load_archive(archive), load_archive(candidate)
-    symbols, pending = archive_coverage(registry_symbols(registry), old)
+    symbols, pending = archive_coverage(registry_symbols(registry, research), old)
     require(summary.get('pending_bootstrap', []) == pending, 'Registry coverage changed')
     require(summary['result'] == 'PASS' and summary['checked'] == summary['passed'] == len(symbols), 'Loader did not pass')
     require(pd.read_csv(report / 'errors.csv').empty, 'Loader reported errors')
@@ -55,22 +61,44 @@ def validate(archive, registry, report, expected_hash, now=None, fetch=fetch_one
     now = pd.Timestamp.now(tz='UTC') if now is None else pd.Timestamp(now)
     require(now.tzinfo is not None, 'UTC-aware clock required')
     latest = old[old.ticker.isin(symbols)].groupby('ticker').date.max()
-    require(set(latest.index) == set(symbols) and latest.nunique() == 1, 'Baseline sessions not synchronized')
-    last = latest.iloc[0]
+    if research:
+        from engine.research_freshness import session_state
+
+        provider = fetch
+        cutoff, _, _ = session_state(None, now)
+
+        def fetch(ticker, start):
+            live = normalize(provider(ticker, start))
+            return live.loc[live.date <= cutoff].copy()
+
+        require(not (safe.PRICE_ONLY & set(pending)), 'Mandatory coverage missing')
+        require(new[new.ticker.isin(symbols)].groupby('ticker').date.max().eq(cutoff).all(),
+                'Final sessions not synchronized')
+    else:
+        require(set(latest.index) == set(symbols) and latest.nunique() == 1, 'Baseline sessions not synchronized')
+    last = latest.min()
     cal = xc.get_calendar('XNYS', start=last - pd.Timedelta(days=10), end=now.tz_convert(None).normalize()+pd.Timedelta(days=2))
     completed = cal.schedule.loc[pd.to_datetime(cal.schedule['close' if 'close' in cal.schedule else 'market_close'],utc=True) + pd.Timedelta(minutes=60) <= now].index
     completed = pd.DatetimeIndex(completed).tz_localize(None)
     require(len(completed) > 0 and last in completed, 'Baseline latest is not a completed session')
     expected = set(completed[completed > last])
-    require(set(added.date) == expected, 'Missing or unexpected completed sessions')
+    if not research:
+        require(set(added.date) == expected, 'Missing or unexpected completed sessions')
     require(set(added.ticker).issubset(symbols), 'Unexpected ticker')
-    for day, group in added.groupby('date'):
-        require(set(group.ticker) == set(symbols), f'Incomplete session {day}')
+    if research:
+        for ticker, through in latest.items():
+            _, needed, status = session_state(through, now)
+            require(status != 'UNVERIFIED' and set(added.loc[added.ticker.eq(ticker), 'date']) == set(needed),
+                    f'{ticker}: missing or unexpected completed sessions')
+    else:
+        for day, group in added.groupby('date'):
+            require(set(group.ticker) == set(symbols), f'Incomplete session {day}')
     diagnostics=[]
     (report/'precision_checks.csv').unlink(missing_ok=True)
     events=[]
     revised=0
     for ticker in symbols:
+        last=latest[ticker]
         base=old[old.ticker==ticker]
         proposed=new[new.ticker==ticker]
         live=normalize(fetch(ticker,(last-pd.Timedelta(days=14)).date().isoformat()))
@@ -89,7 +117,12 @@ def validate(archive, registry, report, expected_hash, now=None, fetch=fetch_one
         x=base.set_index('date').sort_index(); y=proposed.set_index('date').loc[x.index]
         changed=~np.isclose(x[NUM],y[NUM],rtol=1e-12,atol=1e-12).all(axis=1)
         has_event=(fresh[ACTION_FIELDS]!=0).any().any()
-        if changed.any() or has_event:
+        action_changed = any(not same(x[c].fillna(0), y[c].fillna(0)) for c in ACTION_FIELDS)
+        reported_action_change = research and any(
+            not same(merged.loc[merged.date <= last, c+'_stored'].fillna(0),
+                     merged.loc[merged.date <= last, c+'_live']) for c in ACTION_FIELDS)
+        require(not reported_action_change, f'{ticker}: historical action revision requires review')
+        if changed.any() or has_event or action_changed:
             full=normalize(fetch(ticker,base.date.min().date().isoformat()))
             check_prices(full,ticker,[ticker])
             verified=reconcile(base,full)
@@ -99,7 +132,7 @@ def validate(archive, registry, report, expected_hash, now=None, fetch=fetch_one
             compare_reconciled(verified,proposed,ticker,diagnostics)
         finally:
             pd.DataFrame(diagnostics).to_csv(report/'precision_checks.csv',index=False)
-        revised+=int(changed.sum())
+        revised+=int((changed | (x[ACTION_FIELDS].fillna(0) != y[ACTION_FIELDS].fillna(0)).any(axis=1)).sum())
         for r in fresh.itertuples():
             for c in ACTION_FIELDS:
                 if getattr(r,c): events.append({'ticker':ticker,'date':str(r.date),'field':c,'value':float(getattr(r,c))})
