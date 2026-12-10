@@ -1,0 +1,60 @@
+name: Validated QQQ daily update v2.6.2
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: qqq-v262-publication
+  cancel-in-progress: false
+jobs:
+  update:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      TARGET_BRANCH: investment-score-v2.6.2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: investment-score-v2.6.2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: Install dependencies and test
+        run: |
+          python -m pip install -r requirements.txt
+          python -m unittest discover -s tests -v
+      - name: Stage and verify
+        run: |
+          python -m scripts.stage_research_update --registry data/tickers.csv --archive data/daily_prices.csv.gz --ledger data/sma_strategy_ledger.jsonl --out /tmp/qqq-update
+          python -m scripts.verify_research_bundle /tmp/qqq-update data/daily_prices.csv.gz --baseline-ledger data/sma_strategy_ledger.jsonl
+      - name: Publish verified research files atomically
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch origin "$TARGET_BRANCH"
+          test "$(git rev-parse HEAD)" = "$(git rev-parse FETCH_HEAD)"
+          python -m scripts.verify_research_bundle /tmp/qqq-update data/daily_prices.csv.gz --baseline-ledger data/sma_strategy_ledger.jsonl
+          cp /tmp/qqq-update/daily_prices.csv.gz data/daily_prices.csv.gz
+          cp /tmp/qqq-update/sma_strategy_ledger.jsonl data/sma_strategy_ledger.jsonl
+          git add -- data/daily_prices.csv.gz data/sma_strategy_ledger.jsonl
+          if git diff --cached --quiet; then
+            echo 'No changes to publish'
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Update validated market data and QQQ research ledger'
+          git push origin "HEAD:refs/heads/$TARGET_BRANCH"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: qqq-v262-update-${{ github.run_number }}
+          path: /tmp/qqq-update/
+          if-no-files-found: warn
+          retention-days: 7
