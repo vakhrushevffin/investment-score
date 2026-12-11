@@ -129,17 +129,6 @@ hist['Предыдущее']=hist['Состояние'].shift(1)
 changes=hist[(hist['Состояние']!=hist['Предыдущее'])&(hist['Состояние']!='НЕТ ДАННЫХ')].sort_values('Дата',ascending=False)
 st.dataframe(changes.head(40).drop(columns='Предыдущее'),hide_index=True,use_container_width=True)
 st.download_button('Скачать историю сигналов',hist.drop(columns='Предыдущее').to_csv(index=False).encode('utf-8-sig'),file_name=f'{ticker}_signal_history.csv',mime='text/csv')
-st.subheader('Риск портфеля (не прогноз просадки)')
-st.caption(f'Светофоры портфеля на {d:%d.%m.%Y}. Веса вводятся вручную и не нормализуются. Для исторической даты указывайте исторические веса.')
-weights={}
-for t in watch:
- weights[t]=st.number_input(f'{t}: вес в портфеле, %',min_value=0.,max_value=100.,value=round(100/len(watch),2),step=1.,key=f'w_{t}')
-wt=sum(weights.values())
-if wt>100.01:st.warning(f'Сумма весов {wt:.1f}% превышает 100%')
-redweight=sum(w for t,w in weights.items() if state.loc[d,t]=='КРАСНЫЙ')
-yellowweight=sum(w for t,w in weights.items() if state.loc[d,t]=='ЖЁЛТЫЙ')
-st.metric('Доля капитала под красными сигналами',f'{redweight:.1f}%')
-st.metric('Доля капитала под жёлтыми сигналами',f'{yellowweight:.1f}%')
 st.caption('Сигналы коррелируют: семь голосов не равны семи независимым источникам. Историческая эффективность сигналов требует отдельной валидации; сегодняшняя вселенная акций создаёт survivorship bias.')
 
 from engine.research_instruments import RESEARCH
