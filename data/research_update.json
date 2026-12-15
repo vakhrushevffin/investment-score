@@ -1,0 +1,17 @@
+{
+  "result": "PASS",
+  "appended_rows": 104,
+  "revised_rows": 3663,
+  "baseline_rows": 789286,
+  "candidate_rows": 789390,
+  "latest_completed": "2026-12-14",
+  "source_ledger_sha256": "802fceb1cc04389a949582150fc06ad8a8ed28030400020aec72768f2f559108",
+  "qqq_date": "2026-12-14",
+  "success_utc": "2026-12-15T04:53:44.801406+00:00",
+  "source_archive_sha256": "523c1fe7b3ba554b5c56a07d44dd9870f68b351c4f040f2760f2710f43e56550",
+  "files": {
+    "daily_prices.csv.gz": "13e61e85f6aad52fa8c42937f28570d52dda421c1b1912162bc2b1ba673ad7ed",
+    "sma_strategy_ledger.jsonl": "9ecfc8aaad2c7d96eb1f90d5adece4edf1dccff29bbdd89c5efc3f94c3a28c1b"
+  },
+  "source_strategy_sha256": "9816c0ec9c4471c8036ac2a5c92a5090eb7a4c93d017b2b891ea92889fe0c88c"
+}
