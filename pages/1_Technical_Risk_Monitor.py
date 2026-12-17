@@ -1,115 +1,125 @@
-"""Technical Risk Monitor and the existing SMA Strategy Monitor."""
+"""Transparent technical risk dashboard. Research, not an order execution system."""
 import io
-from pathlib import Path
-
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
 from engine.research_freshness import session_state
-from engine.research_instruments import RESEARCH
-from engine.sma_strategy_ui import render as render_sma_monitor
-from engine.technical_risk import NAMES, archive_signals, read_bars
+from engine.technical_risk import archive_signals, read_bars
 from scripts.update_data import registry
 
-GREEN, RED, MISSING = "🟢", "🔴", "●"
-EXPLAIN = (
-    "Закрытие ниже SMA200",
-    "Нисходящее состояние Volatility Stop с ATR20 × 2",
-    "Отношение к SPY ниже SMA100 отношения",
-    "MACD (12, 26) ниже сигнальной EMA9",
-    "−DI14 выше +DI14",
-    "Chaikin Money Flow за 21 сессию ниже нуля",
-    "Закрытие SPY ниже собственной SMA200",
+# Engine keys, original display labels and conditions for the red light.
+INDICATORS = (
+    ('SPY', 'SPY regime', 'SPY ниже собственной SMA200'),
+    ('RS100/SPY', 'RS100 / SPY', 'Отношение цены к SPY ниже собственной SMA100'),
+    ('SMA200', 'SMA200', 'Скорректированное закрытие ниже SMA200'),
+    ('VSTOP', 'VSTOP (20, 2)', 'Нисходящее состояние Volatility Stop'),
+    ('CMF21', 'CMF21', 'Chaikin Money Flow за 21 сессию ниже нуля'),
+    ('MACD', 'MACD', 'MACD(12,26) ниже сигнальной линии (9)'),
+    ('DMI14', 'DMI14', '−DI(14) выше +DI(14)'),
 )
-
 
 def archive_compression(payload):
-    return "gzip" if payload.startswith(b"\x1f\x8b") else None
+    return 'gzip' if payload.startswith(b'\x1f\x8b') else None
 
 
-@st.cache_data(max_entries=1, show_spinner="Расчёт индикаторов…")
-def calculate(payload, tickers, session):
-    # The cache key advances at the finality cutoff of each trading session.
-    cutoff = session.tz_localize("UTC") + pd.Timedelta(days=1)
-    return archive_signals(read_bars(payload), tickers, cutoff)[1]
+@st.cache_data(max_entries=1, show_spinner='Расчёт индикаторов…')
+def calculate(csv_bytes, active, session):
+    raw = read_bars(csv_bytes)
+    tickers = sorted(set(raw.ticker) & set(active))
+    cutoff = session.tz_localize('UTC') + pd.Timedelta(days=1)
+    _, results = archive_signals(raw, tickers, cutoff)
+    if not results:
+        raise ValueError('Нет активных акций с котировками')
+
+    close = pd.DataFrame({ticker: item[1] for ticker, item in results.items()})
+    sma = pd.DataFrame({ticker: item[2] for ticker, item in results.items()})
+    votes = {ticker: item[0] for ticker, item in results.items()}
+    reds = pd.DataFrame({ticker: frame.eq(False).sum(axis=1).where(frame.notna().any(axis=1))
+                         for ticker, frame in votes.items()})
+    greens = pd.DataFrame({ticker: frame.eq(True).sum(axis=1) for ticker, frame in votes.items()})
+    # The original red threshold is four. A status needs a majority of seven.
+    state = pd.DataFrame('НЕТ ДАННЫХ', index=close.index, columns=close.columns)
+    state = state.mask(reds.ge(4).fillna(False), 'КРАСНЫЙ').mask(greens.ge(4), 'ЗЕЛЁНЫЙ')
+    return close, reds, state, votes, sma
 
 
-def color(value):
-    return MISSING if pd.isna(value) else GREEN if value else RED
+# Streamlit multipage: main app controls page configuration
+st.title('Technical Risk Monitor')
+st.caption('Исследовательский монитор рисков • исторические сигналы • без исполнения сделок')
+from pathlib import Path
 
-
-def shade_missing(table):
-    return table.style.map(lambda value: "color: #717985" if value == MISSING else "",
-                           subset=list(NAMES))
-
-
-st.title("Technical Risk Monitor")
-archive = Path(__file__).resolve().parents[1] / "data" / "daily_prices.csv.gz"
-with st.expander("Источник котировок и обновление"):
-    upload = st.file_uploader("Загрузить исторические цены (CSV)", type=["csv"])
+archive = Path(__file__).resolve().parents[1] / 'data' / 'daily_prices.csv.gz'
+with st.expander('Источник котировок и обновление', expanded=False):
+ st.caption('Используется опубликованный архив. Чтобы проверить другой набор котировок, загрузите CSV.')
+ upload=st.file_uploader('Обновить исторические цены (CSV)',type=['csv'])
 if upload is not None:
-    csv_bytes, source = upload.getvalue(), "Загруженный CSV"
+ csv_bytes=upload.getvalue()
+ source='Загруженный CSV'
 elif archive.exists():
-    csv_bytes, source = archive.read_bytes(), "Встроенный исторический архив"
+ csv_bytes=archive.read_bytes()
+ source='Встроенный исторический архив'
 else:
-    st.error("Архив котировок недоступен. Загрузите CSV.")
-    st.stop()
+ st.error('Нет встроенного архива. Загрузите CSV в разделе источника котировок.');st.stop()
+active=tuple(sorted(registry().query('enabled and technical_enabled').ticker))
+session, _, _ = session_state(None, pd.Timestamp.now(tz='UTC'))
+try: c,reds,state,votes,ma200=calculate(csv_bytes,active,session)
+except (KeyError, ValueError, OSError) as e:
+ st.error(f'Не удалось обработать данные: {e}');st.stop()
+latest_dates={ticker: c[ticker].last_valid_index() for ticker in c}
+missing=sorted(set(active) - {ticker for ticker, last in latest_dates.items() if last is not None})
+if missing:
+ st.warning(f'Без истории котировок ({len(missing)}): ' + ', '.join(missing))
+selected=[ticker for ticker in c if latest_dates[ticker] is not None]
+if not selected: st.error('Нет активных акций с котировками');st.stop()
+c=c[selected];reds=reds[selected];state=state[selected];ma200=ma200[selected]
+last=max(latest_dates[ticker] for ticker in selected)
+st.caption(f'Источник: {source} · Последняя дата: {last:%d.%m.%Y} · {len(c.columns)} акций · исторические данные, не онлайн-сигналы')
+if last < session: st.warning('Котировки отстают от последней завершённой сессии. Сигналы нельзя использовать как актуальные.')
+latest=state.loc[session];lastred=reds.loc[session]
+watch=list(c.columns)
+summary=pd.DataFrame({'Тикер':watch,'Режим':[latest[t] for t in watch],'Красных из 7':[int(lastred[t]) if pd.notna(lastred[t]) else None for t in watch], 'Закрытие':[float(c.loc[last,t]) if pd.notna(c.loc[last,t]) else None for t in watch], 'Дата цены':[latest_dates[t].date().isoformat() for t in watch]})
+col1,col2,col3=st.columns(3)
+col1.metric('Красных акций',int((summary['Режим']=='КРАСНЫЙ').sum()))
+col2.metric('Без данных',int((summary['Режим']=='НЕТ ДАННЫХ').sum()))
+col3.metric('Зелёных акций',int((summary['Режим']=='ЗЕЛЁНЫЙ').sum()))
+st.subheader('Сводка наблюдения')
+status_filter=st.radio('Фильтр по статусу', ['Все', '🔴 Красные', '⚪ Нет данных', '🟢 Зелёные'], horizontal=True, key='technical_status_filter')
+status_map={'🔴 Красные':'КРАСНЫЙ','⚪ Нет данных':'НЕТ ДАННЫХ','🟢 Зелёные':'ЗЕЛЁНЫЙ'}
+filtered_summary=summary if status_filter=='Все' else summary.loc[summary['Режим'].eq(status_map[status_filter])]
+st.caption(f'Показано: {len(filtered_summary)} из {len(summary)}')
+if filtered_summary.empty:
+ st.info('Нет акций с выбранным статусом.')
+st.dataframe(filtered_summary,hide_index=True,use_container_width=True)
+st.download_button('Экспорт сводки CSV',filtered_summary.to_csv(index=False).encode('utf-8-sig'),file_name='technical_risk_summary.csv',mime='text/csv')
+st.subheader('Карточка акции')
+ticker=st.selectbox('Тикер',watch)
+day=st.date_input('Дата анализа',value=session.date(),min_value=c.index.min().date(),max_value=session.date())
+idx=c.index[c.index<=pd.Timestamp(day)]
+if not len(idx):st.stop()
+d=idx[-1]
+col1,col2=st.columns([1,2])
+with col1:
+ st.metric('Состояние',state.loc[d,ticker]);st.metric('Красных',f'{int(reds.loc[d,ticker])}/7' if pd.notna(reds.loc[d,ticker]) else 'н/д')
+ st.caption('4+ красных — сигнал риска для анализа, не автоматическая рекомендация продать.')
+with col2:
+ rows=[]
+ for key,name,explain in INDICATORS:
+  v=votes[ticker].loc[d,key]
+  rows.append({'Индикатор':name,'Светофор':'🔴 Красный' if pd.notna(v) and not bool(v) else ('🟢 Зелёный' if pd.notna(v) else '⚪ Недостаточно данных'),'Условие красного':explain})
+ st.dataframe(pd.DataFrame(rows),hide_index=True,use_container_width=True)
+prices=c[ticker].loc[:d].tail(450);sma=ma200[ticker].reindex(prices.index)
+fig=go.Figure();fig.add_trace(go.Scatter(x=prices.index,y=prices,name='Adj close'));fig.add_trace(go.Scatter(x=sma.index,y=sma,name='SMA200'));fig.update_layout(height=360,margin=dict(l=10,r=10,t=25,b=10),title=f'{ticker}: цена и SMA200');st.plotly_chart(fig,use_container_width=True)
+st.subheader('История предупреждений')
+hist=pd.DataFrame({'Дата':state.index,'Состояние':state[ticker].values,'Красных':reds[ticker].values})
+hist['Предыдущее']=hist['Состояние'].shift(1)
+changes=hist[(hist['Состояние']!=hist['Предыдущее'])&(hist['Состояние']!='НЕТ ДАННЫХ')].sort_values('Дата',ascending=False)
+st.dataframe(changes.head(40).drop(columns='Предыдущее'),hide_index=True,use_container_width=True)
+st.download_button('Скачать историю сигналов',hist.drop(columns='Предыдущее').to_csv(index=False).encode('utf-8-sig'),file_name=f'{ticker}_signal_history.csv',mime='text/csv')
+st.caption('Сигналы коррелируют: семь голосов не равны семи независимым источникам. Историческая эффективность сигналов требует отдельной валидации; сегодняшняя вселенная акций создаёт survivorship bias.')
 
-watch = tuple(sorted(registry().query("enabled and technical_enabled").ticker))
-last, _, _ = session_state(None, pd.Timestamp.now(tz="UTC"))
-try:
-    results = calculate(csv_bytes, watch, last)
-except (KeyError, ValueError, OSError) as exc:
-    st.error(f"Не удалось обработать данные: {exc}")
-    st.stop()
-
-st.caption(f"{source} · Сессия {last:%d.%m.%Y} · {len(watch)} активных тикеров")
-summary = pd.DataFrame(
-    [[ticker, *(color(value) for value in results[ticker][0].loc[last])] for ticker in watch],
-    columns=["Ticker", *NAMES],
-)
-indicator = st.selectbox("Индикатор для фильтра", ["Любой", *NAMES])
-selection = st.radio("Цвет", ["Все", RED, GREEN, MISSING], horizontal=True,
-                     format_func=lambda item: "Серый (N/A)" if item == MISSING else item,
-                     key="technical_status_filter")
-if selection != "Все":
-    columns = list(NAMES) if indicator == "Любой" else [indicator]
-    summary = summary.loc[summary[columns].eq(selection).any(axis=1)]
-st.dataframe(shade_missing(summary), hide_index=True, use_container_width=True,
-             column_config={name: st.column_config.TextColumn(width="small") for name in summary})
-st.download_button("Экспорт сводки CSV", summary.to_csv(index=False).encode("utf-8-sig"),
-                   file_name="technical_risk_summary.csv", mime="text/csv")
-with st.expander("Правила светофоров"):
-    st.caption("🔴 Условия ниже. 🟢 Для VSTOP это восходящее состояние, для остальных — обратное условие, включая равенство. :gray[●] Данные отсутствуют, некорректны или устарели. При равенстве цены и границы VSTOP сохраняет предыдущее состояние.")
-    st.table(pd.DataFrame({"Индикатор": NAMES, "Красный": EXPLAIN}))
-
-st.subheader("Карточка акции")
-ticker = st.selectbox("Тикер", watch)
-votes, prices, sma, _ = results[ticker]
-day = st.date_input("Дата анализа", value=last.date(), min_value=votes.index[0].date(),
-                    max_value=last.date())
-day = votes.index.asof(pd.Timestamp(day))
-st.caption(f"Сессия {day:%d.%m.%Y}")
-states = votes.loc[day]
-st.metric("Красных сигналов", f"{int(states.eq(False).sum())} / {int(states.notna().sum())}"
-          if states.notna().any() else "н/д")
-st.dataframe(shade_missing(pd.DataFrame([[color(value) for value in states]], columns=NAMES)),
-             hide_index=True)
-recent = prices.loc[:day].tail(450)
-fig = go.Figure()
-fig.add_scatter(x=recent.index, y=recent, name="Adj close")
-fig.add_scatter(x=recent.index, y=sma.reindex(recent.index), name="SMA200")
-fig.update_layout(height=360, margin=dict(l=10, r=10, t=25, b=10), title=f"{ticker} · цена и SMA200")
-st.plotly_chart(fig, use_container_width=True)
-
-st.subheader("История светофоров")
-history = votes.loc[:day].apply(lambda column: column.map(color))
-history.insert(0, "Красных", votes.loc[:day].eq(False).sum(axis=1))
-changes = history.ne(history.shift()).any(axis=1) & votes.loc[:day].notna().any(axis=1)
-st.dataframe(shade_missing(history.loc[changes].iloc[::-1].head(40)), use_container_width=True)
-st.download_button("Скачать историю сигналов", history.to_csv(index_label="Дата").encode("utf-8-sig"),
-                   file_name=f"{ticker}_signal_history.csv", mime="text/csv")
+from engine.research_instruments import RESEARCH
+from engine.sma_strategy_ui import render as render_sma_monitor
 
 @st.cache_data(max_entries=1, show_spinner=False)
 def research_bars(csv_bytes):
