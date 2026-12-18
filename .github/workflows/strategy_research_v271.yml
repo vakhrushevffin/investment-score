@@ -1,0 +1,85 @@
+name: Validated QQQ daily update v2.7.1
+on:
+  schedule:
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish validated data instead of a dry run
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qqq-v271-publication
+  cancel-in-progress: false
+
+jobs:
+  update:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || vars.ENABLE_V271_SCHEDULE == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: investment-score-v2.7.1
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: Record checkout base
+        run: |
+          mkdir -p /tmp/strategy-diagnostics
+          git rev-parse HEAD > /tmp/strategy-diagnostics/base_commit.txt
+      - name: Install dependencies and run tests
+        run: |
+          python -m pip install -r requirements.txt
+          python -m unittest discover -s tests -v
+      - name: Stage and verify candidate
+        run: |
+          python -m scripts.stage_strategy_research --registry data/tickers.csv --archive data/daily_prices.csv.gz --ledger data/sma_strategy_ledger.jsonl --previous-manifest data/strategy_research.json --out /tmp/strategy-stage --retry
+          python -m scripts.verify_strategy_publication /tmp/strategy-stage
+      - name: Publish verified data in one commit
+        if: github.event_name == 'schedule' || inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh auth setup-git
+          python -m scripts.publish_strategy_update /tmp/strategy-stage --v271 --base "$(cat /tmp/strategy-diagnostics/base_commit.txt)" --diagnostic /tmp/strategy-diagnostics/publication.json
+      - name: Record successful dry run
+        if: github.event_name == 'workflow_dispatch' && !inputs.publish
+        run: |
+          python - <<'PYTHON'
+          import json
+          from pathlib import Path
+          root = Path("/tmp/strategy-diagnostics")
+          base = (root / "base_commit.txt").read_text().strip()
+          metadata = json.loads(Path("/tmp/strategy-stage/strategy_research.json").read_text())
+          (root / "publication.json").write_text(json.dumps({
+              "result": "DRY_RUN", "base": base, "head": base,
+              "target_ref": "refs/heads/investment-score-v2.7.1",
+              "qqq_date": metadata["through"],
+          }) + "\n")
+          PYTHON
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: strategy-v271-diagnostics-${{ github.run_number }}-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: warn
+          path: |
+            /tmp/strategy-diagnostics/base_commit.txt
+            /tmp/strategy-diagnostics/publication.json
+            /tmp/strategy-stage/research_update.json
+            /tmp/strategy-stage/strategy_research.json
+            /tmp/strategy-stage/summary.json
+            /tmp/strategy-stage/errors.csv
+            /tmp/strategy-stage/ticker_checks.csv
+            /tmp/strategy-stage/retry_attempts.csv
+            /tmp/strategy-stage/verification_attempts.jsonl
