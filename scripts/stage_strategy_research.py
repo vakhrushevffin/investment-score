@@ -9,9 +9,9 @@ from scripts.stage_research_update import stage as stage_prices
 from scripts.verify_research_bundle import verify as verify_prices
 
 
-def stage(registry, archive, ledger, previous_manifest, output, *, fetch=safe.fetch_one, now=None):
+def stage(registry, archive, ledger, previous_manifest, output, *, fetch=safe.fetch_one, now=None, retry_delays=()):
     previous_hash = file_hash(previous_manifest) if previous_manifest.exists() else None
-    stage_prices(registry, archive, ledger, output, fetch=fetch, now=now)
+    stage_prices(registry, archive, ledger, output, fetch=fetch, now=now, retry_delays=retry_delays)
     try:
         base = verify_prices(output, archive, ledger)
         report = write_publication(output / "daily_prices.csv.gz", output)
@@ -35,5 +35,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("registry", "archive", "ledger", "previous-manifest", "out"):
         parser.add_argument("--" + key, type=Path, required=True)
+    parser.add_argument("--retry", action="store_true")
     args = parser.parse_args()
-    print(stage(args.registry, args.archive, args.ledger, args.previous_manifest, args.out))
+    def fetch(ticker, start):
+        return safe.fetch_one(ticker, start, rate_retries=not args.retry)
+    print(stage(args.registry, args.archive, args.ledger, args.previous_manifest, args.out, fetch=fetch,
+                retry_delays=(60, 180, 300) if args.retry else ()))

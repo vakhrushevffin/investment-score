@@ -21,7 +21,12 @@ def normalize(x):
             x[c]=0.
         x[c]=pd.to_numeric(x[c],errors='coerce')
         require(np.isfinite(x[c]).all() and (x[c]>=0).all(),f'Invalid {c}')
-    require(np.isfinite(x[NUM]).all().all(),'Nonfinite prices')
+    invalid = ~np.isfinite(x[NUM])
+    if invalid.any().any():
+        error = ValueError('Nonfinite prices')
+        error.invalid_fields = ','.join(invalid.columns[invalid.any()])
+        error.invalid_dates = ','.join(x.loc[invalid.any(axis=1), 'date'].astype(str).unique()[:20]) if 'date' in x else ''
+        raise error
     return x
 
 def reconcile(old,live):

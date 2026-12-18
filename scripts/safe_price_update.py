@@ -91,11 +91,11 @@ def load_archive(path):
     return old
 
 
-def fetch_one(ticker, start):
+def fetch_one(ticker, start, *, rate_retries=True):
     import yfinance as yf
     from yfinance.exceptions import YFRateLimitError
 
-    for delay in (0, 60):
+    for delay in ((0, 60) if rate_retries else (0,)):
         time.sleep(delay or 2)
         try:
             raw = yf.Ticker(ticker).history(
@@ -103,7 +103,7 @@ def fetch_one(ticker, start):
             )
             break
         except YFRateLimitError:
-            if delay:
+            if delay or not rate_retries:
                 raise
     if raw is None or raw.empty:
         raise ValueError('Empty Yahoo response')
@@ -123,15 +123,54 @@ def fetch_one(ticker, start):
     return normalize(x)
 
 
-def run(registry, archive, output, lookback_days, max_stale_days, fetch=fetch_one, *, research=False, now=None):
+def retryable(exc):
+    message = str(exc)
+    return (message in {'Nonfinite prices', 'Empty Yahoo response', 'Incomplete or unexpected completed sessions'}
+            or 'invalid OHLC relationship' in message or 'invalid price/volume' in message
+            or getattr(getattr(exc, 'response', None), 'status_code', None) in {429, 500, 502, 503, 504}
+            or isinstance(exc, (TimeoutError, ConnectionError))
+            or type(exc).__name__ in {'YFRateLimitError', 'Timeout', 'ConnectTimeout', 'ReadTimeout'})
+
+
+def verification_fetch(fetch, output, delays, sleep=time.sleep):
+    """Retry transient transport or malformed response during independent verification."""
+    def checked(ticker, start):
+        for attempt, delay in enumerate((0, *delays), 1):
+            if delay:
+                sleep(delay)
+            began = dt.datetime.now(dt.timezone.utc).isoformat()
+            event = dict(attempt=attempt, ticker=ticker, start_utc=began, stage='verification_fetch')
+            try:
+                frame = normalize(fetch(ticker, start))
+                check_prices(frame, ticker, [ticker])
+            except Exception as exc:
+                transient = retryable(exc)
+                event.update(status='FAIL', category='temporary' if transient else 'permanent',
+                             error=str(exc) if isinstance(exc, ValueError) else type(exc).__name__,
+                             fields=getattr(exc, 'invalid_fields', ''), dates=getattr(exc, 'invalid_dates', ''))
+                if not transient or attempt > len(delays):
+                    raise ValueError(f'{ticker}: independent provider check failed ({event["error"]})') from exc
+            else:
+                event.update(status='PASS', recovered=attempt > 1)
+                return frame
+            finally:
+                event['end_utc'] = dt.datetime.now(dt.timezone.utc).isoformat()
+                with output.open('a') as handle:
+                    handle.write(json.dumps(event) + '\n')
+    return checked
+
+
+def run(registry, archive, output, lookback_days, max_stale_days, fetch=fetch_one, *, research=False, now=None, retry_delays=(), sleep=time.sleep):
     output.mkdir(parents=True, exist_ok=True)
     (output / 'candidate_daily_prices.csv.gz').unlink(missing_ok=True)
     summary = {'result': 'FAIL', 'mode': 'DRY_RUN', 'baseline_unchanged': True}
-    checks, errors, volume_notes = [], [], []
+    checks, errors, volume_notes, attempts = [], [], [], []
     try:
         old = load_archive(archive)
         symbols, pending = archive_coverage(registry_symbols(registry, research), old)
         summary['pending_bootstrap'] = pending
+        if retry_delays and pending:
+            raise ValueError('Active instruments missing from baseline: ' + ', '.join(pending))
         if research and PRICE_ONLY.intersection(pending):
             raise ValueError('Mandatory instruments missing from baseline')
         if research:
@@ -148,43 +187,74 @@ def run(registry, archive, output, lookback_days, max_stale_days, fetch=fetch_on
         start = min(today - dt.timedelta(days=lookback_days), old.date.max().date() - dt.timedelta(days=14)).isoformat()
         additions = []
         archive_columns = list(old.columns)
-        for ticker in symbols:
+        def check_ticker(ticker):
             old_t = old.loc[old.ticker.eq(ticker)]
-            row = {'ticker': ticker, 'status': 'FAIL', 'appended_rows': 0}
-            try:
-                ticker_start = min(start, (old_t.date.max() - pd.Timedelta(days=14)).date().isoformat()) if research else start
-                live = normalize(fetch(ticker, ticker_start))
-                check_prices(live, ticker, [ticker])
-                newest = live.date.max()
-                if newest.date() > today or (today-newest.date()).days > max_stale_days:
-                    raise ValueError('Future/stale session')
-                overlap = old_t.merge(live,on=['ticker','date'],suffixes=('_base','_live'))
-                if len(overlap)<3 or newest<old_t.date.max(): raise ValueError('Insufficient overlap')
-                expected = old_t[old_t.date>=live.date.min()]
-                if set(expected.date)!=set(live.loc[live.date<=old_t.date.max(),'date']): raise ValueError('Historical session mismatch')
-                fresh=live[live.date>old_t.date.max()]
-                if research:
-                    cutoff, expected_fresh, status = session_state(old_t.date.max(), clock)
-                    if status == 'UNVERIFIED' or newest != cutoff or set(fresh.date) != set(expected_fresh):
-                        raise ValueError('Incomplete or unexpected completed sessions')
-                event=(fresh[ACTION_FIELDS]!=0).any().any()
-                if research:
-                    event |= any(not same(overlap[c+'_base'].fillna(0), overlap[c+'_live']) for c in ACTION_FIELDS)
-                for d,base_v,live_v in zip(overlap.date,overlap.volume_base,overlap.volume_live):
-                    if base_v!=live_v: volume_notes.append({'ticker':ticker,'date':str(d.date()),'baseline_volume':float(base_v),'provider_volume':float(live_v)})
-                changed=any(not same(overlap[c+'_base'],overlap[c+'_live'],rtol=5e-5 if c=='adj_close' else 2e-5) for c in NUM if c!='volume')
-                if event or changed:
-                    full=normalize(fetch(ticker,old_t.date.min().date().isoformat()))
-                    check_prices(full,ticker,[ticker])
-                    result=reconcile(old_t,full)
-                else:
-                    result=pd.concat([old_t,fresh[archive_columns]],ignore_index=True)
-                additions.append(result)
-                row.update(status='PASS',appended_rows=len(result)-len(old_t))
-            except Exception as exc:
-                errors.append({'ticker':ticker,'error':str(exc)})
-                row['error']=str(exc)
-            checks.append(row)
+            notes = []
+            ticker_start = min(start, (old_t.date.max() - pd.Timedelta(days=14)).date().isoformat()) if research else start
+            live = normalize(fetch(ticker, ticker_start))
+            check_prices(live, ticker, [ticker])
+            newest = live.date.max()
+            if newest.date() > today or (today-newest.date()).days > max_stale_days:
+                raise ValueError('Future/stale session')
+            overlap = old_t.merge(live,on=['ticker','date'],suffixes=('_base','_live'))
+            if len(overlap)<3 or newest<old_t.date.max(): raise ValueError('Insufficient overlap')
+            expected = old_t[old_t.date>=live.date.min()]
+            if set(expected.date)!=set(live.loc[live.date<=old_t.date.max(),'date']): raise ValueError('Historical session mismatch')
+            fresh=live[live.date>old_t.date.max()]
+            if research:
+                cutoff, expected_fresh, status = session_state(old_t.date.max(), clock)
+                if status == 'UNVERIFIED' or newest != cutoff or set(fresh.date) != set(expected_fresh):
+                    raise ValueError('Incomplete or unexpected completed sessions')
+            event=(fresh[ACTION_FIELDS]!=0).any().any()
+            if research:
+                event |= any(not same(overlap[c+'_base'].fillna(0), overlap[c+'_live']) for c in ACTION_FIELDS)
+            for d,base_v,live_v in zip(overlap.date,overlap.volume_base,overlap.volume_live):
+                if base_v!=live_v: notes.append({'ticker':ticker,'date':str(d.date()),'baseline_volume':float(base_v),'provider_volume':float(live_v)})
+            changed=any(not same(overlap[c+'_base'],overlap[c+'_live'],rtol=5e-5 if c=='adj_close' else 2e-5) for c in NUM if c!='volume')
+            if event or changed:
+                full=normalize(fetch(ticker,old_t.date.min().date().isoformat()))
+                check_prices(full,ticker,[ticker])
+                result=reconcile(old_t,full)
+            else:
+                result=pd.concat([old_t,fresh[archive_columns]],ignore_index=True)
+            return result, notes
+        pending_tickers = list(symbols)
+        by_ticker, failures = {}, {}
+        for number, delay in enumerate((0, *retry_delays), 1):
+            if not pending_tickers:
+                break
+            if delay:
+                sleep(delay)
+            next_round = []
+            for ticker in pending_tickers:
+                began = dt.datetime.now(dt.timezone.utc).isoformat()
+                note = {'attempt': number, 'ticker': ticker, 'start_utc': began}
+                try:
+                    result, notes = check_ticker(ticker)
+                    by_ticker[ticker] = result
+                    volume_notes.extend(notes)
+                    failures.pop(ticker, None)
+                    note.update(status='PASS', recovered=number > 1)
+                except Exception as exc:
+                    message = str(exc)
+                    # Retrying structural and reconciliation failures cannot repair the baseline.
+                    temporary = retryable(exc)
+                    fields = getattr(exc, 'invalid_fields', '')
+                    dates_bad = getattr(exc, 'invalid_dates', '')
+                    failures[ticker] = message if not retry_delays else (
+                        message if isinstance(exc, ValueError) else type(exc).__name__)
+                    note.update(status='FAIL', error=failures[ticker], category='temporary' if temporary else 'permanent',
+                                stage='ticker_validation', fields=fields, dates=dates_bad)
+                    if temporary:
+                        next_round.append(ticker)
+                note['end_utc'] = dt.datetime.now(dt.timezone.utc).isoformat()
+                attempts.append(note)
+            pending_tickers = next_round
+        additions = [by_ticker[ticker] for ticker in symbols if ticker in by_ticker]
+        errors = [{'ticker': ticker, 'error': failures[ticker]} for ticker in symbols if ticker in failures]
+        checks = [dict(ticker=ticker, status='PASS', appended_rows=len(by_ticker[ticker])-int(old.ticker.eq(ticker).sum()))
+                  if ticker in by_ticker else dict(ticker=ticker, status='FAIL', appended_rows=0, error=failures[ticker])
+                  for ticker in symbols]
         if errors:
             raise ValueError(f'{len(errors)} ticker checks failed; no candidate archive produced')
         candidate = pd.concat([old.loc[~old.ticker.isin(symbols)], *additions], ignore_index=True)
@@ -213,6 +283,8 @@ def run(registry, archive, output, lookback_days, max_stale_days, fetch=fetch_on
                        note='Candidate artifact only; no commit or production update.')
     except Exception as exc:
         summary['error'] = str(exc)[:500]
+    if retry_delays:
+        pd.DataFrame(attempts).to_csv(output/'retry_attempts.csv', index=False)
     pd.DataFrame(volume_notes,columns=['ticker','date','baseline_volume','provider_volume']).to_csv(output/'volume_revisions.csv',index=False)
     pd.DataFrame(checks).to_csv(output / 'ticker_checks.csv', index=False)
     pd.DataFrame(errors, columns=['ticker', 'error']).to_csv(output / 'errors.csv', index=False)

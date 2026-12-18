@@ -4,7 +4,13 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
+import plotly.graph_objects as go
+
+from engine.historical_analytics import high_low
+
 from engine import strategy_research as qr
+from engine.drawdown import history, summary as drawdown_summary
+from engine.sma_strategy_ui import render_legacy_details
 from engine.research_freshness import session_state
 from engine.strategy_publication import file_hash, published_snapshot, read_snapshot
 
@@ -13,11 +19,18 @@ DATA = ROOT / "data"
 
 
 @st.cache_data(max_entries=4, show_spinner="Расчёт исторических моделей QQQ")
-def calculate(path, checksum, end, rate):
+def calculate(path, checksum, start, end, rate, contract, models, capital, engine_hash):
     if file_hash(path) != checksum:
         raise ValueError("Снимок изменился во время чтения")
-    q = read_snapshot(path, qr.START, end)
-    return qr.run(q, rate, end=end), qr.describe(q).loc[qr.START:end]
+    q = read_snapshot(path, start, end)
+    return qr.run(q, rate, start=start, end=end), qr.signals(q).loc[start:end, "RV21"], q.close.loc[start:end]
+
+
+@st.cache_data(max_entries=2, show_spinner=False)
+def snapshot_dates(path, checksum):
+    if file_hash(path) != checksum:
+        raise ValueError("Снимок изменился во время чтения")
+    return pd.DatetimeIndex(pd.read_csv(path, usecols=["date"], parse_dates=["date"]).date).sort_values()
 
 
 @st.cache_data(max_entries=2, show_spinner=False)
@@ -25,9 +38,17 @@ def archive_hash(path, modified, size):
     return file_hash(Path(path))
 
 
+@st.cache_data(max_entries=2, show_spinner=False)
+def legacy_bars(path, checksum):
+    if file_hash(path) != checksum:
+        raise ValueError("Архив изменился во время чтения")
+    return qr.load_qqq(path)
+
+
 st.title("Strategy Research Monitor")
 st.caption("QQQ · Research Validation Contract · QR-001.5.0")
 source = st.radio("Снимок", ["Опубликованные данные", "Контрольный QR-001.5.0"], horizontal=True)
+period = st.selectbox("Исторический период", ["Вся история", "1 год", "3 года", "5 лет", "10 лет"])
 rate = st.selectbox("Условные издержки, б.п.", qr.RATES)
 
 try:
@@ -43,27 +64,37 @@ try:
             same_archive = False
         if same_archive:
             expected, missing, freshness = session_state(end, pd.Timestamp.now(tz="UTC"))
-            st.caption(f"Последняя ожидаемая сессия {expected:%d.%m.%Y} · Пропущено {len(missing)} · {freshness}")
+            if freshness == "CURRENT":
+                st.caption(f"Данные актуальны на {pd.Timestamp(end):%d.%m.%Y}")
+            else:
+                st.warning(f"Последнее проверенное наблюдение: {pd.Timestamp(end):%d.%m.%Y}. Данные не подтверждены как актуальные.")
         else:
-            st.warning("Архив котировок не подтверждён манифестом. Показан последний проверенный снимок.")
+            st.warning(f"Архив котировок не подтверждён. Последний проверенный снимок: {pd.Timestamp(end):%d.%m.%Y}.")
     else:
         path = ROOT / "tests/fixtures/qr001/qqq.csv.gz"
         checksum = qr.CONTROL_SHA256
         end = qr.END
-    results, indicators = calculate(path, checksum, end, rate)
+        st.caption(f"Замороженный снимок по {pd.Timestamp(end):%d.%m.%Y}")
+    cutoff = pd.Timestamp(qr.START) if period == "Вся история" else (
+        pd.Timestamp(end) - pd.DateOffset(years=int(period.split()[0]))
+    )
+    # Use the actual snapshot dates and leave the entire prefix for warm-up.
+    dates = snapshot_dates(path, checksum)
+    position = dates.searchsorted(cutoff)
+    if position >= len(dates) or dates[position] >= pd.Timestamp(end):
+        raise ValueError("Недостаточно сессий в выбранном периоде")
+    start = dates[position].date().isoformat()
+    results, rv21, close = calculate(path, checksum, start, end, rate,
+                                      (qr.CONTRACT, qr.METHODOLOGY), tuple(qr.MODELS.items()), qr.CAPITAL, file_hash(Path(qr.__file__)))
+    bars = legacy_bars(price_archive, manifest["source_archive_sha256"]) if source == "Опубликованные данные" and same_archive else None
 except (OSError, ValueError, KeyError, EOFError) as error:
     st.error(f"Проверенный результат для выбранного снимка недоступен. {error}")
     st.stop()
 
-st.caption(f"Исторический период 03.01.2000–{pd.Timestamp(end):%d.%m.%Y} · SHA-256 {checksum}")
+st.caption(f"Период расчёта {pd.Timestamp(start):%d.%m.%Y}–{pd.Timestamp(end):%d.%m.%Y} · начальный капитал {qr.CAPITAL:,.0f} USD")
 labels = list(qr.MODELS.values())
 selection = st.multiselect("Модели на графиках", labels, default=labels)
 show = {model: result for model, result in results.items() if qr.MODELS[model] in selection}
-window = st.selectbox("Окно графиков", ["Вся история", "10 лет", "5 лет", "1 год"])
-start = qr.START if window == "Вся история" else str(
-    (pd.Timestamp(end) - pd.DateOffset(years=int(window.split()[0]))).date()
-)
-
 tab_summary, tab_risk, tab_events = st.tabs(["Модели", "Риск и экспозиция", "Модельные операции"])
 with tab_summary:
     rows = []
@@ -77,28 +108,50 @@ with tab_summary:
                      "Макс. восстановление, сессий": summary["Longest_Recovery"]})
     st.dataframe(pd.DataFrame(rows), hide_index=True)
     if show:
-        st.subheader("Виртуальный капитал, USD")
-        st.line_chart(pd.DataFrame({qr.MODELS[m]: r[0].Equity_USD for m, r in show.items()}).loc[start:])
-        st.subheader("Просадка от исторического максимума, %")
-        st.line_chart(pd.DataFrame({qr.MODELS[m]: r[0].Drawdown * 100 for m, r in show.items()}).loc[start:])
+        st.subheader("Equity Curve")
+        show_hwm = st.checkbox("Показать High Water Mark на графике капитала")
+        chart = go.Figure()
+        for model, (daily, _, _, _) in show.items():
+            name = qr.MODELS[model]
+            chart.add_scatter(x=daily.index, y=daily.Equity_USD, name=name)
+            if show_hwm:
+                chart.add_scatter(x=daily.index, y=daily.Peak_USD, name=f"{name} HWM",
+                                  line={"dash": "dot"})
+        # The initial marker belongs to the first real session, before any fill.
+        chart.add_scatter(x=[pd.Timestamp(start)], y=[qr.CAPITAL], mode="markers",
+                          name="До первой операции")
+        chart.update_layout(yaxis_title="USD")
+        st.plotly_chart(chart, use_container_width=True)
+        st.subheader("Drawdown Analytics")
+        st.line_chart(pd.DataFrame({qr.MODELS[m]: r[0].Drawdown * 100 for m, r in show.items()}))
 with tab_risk:
-    st.subheader("RV21")
-    st.line_chart(indicators.loc[start:, "RV21"] * 100, y_label="Годовая волатильность, %")
-    st.subheader("Dual Trend")
-    st.caption("A — выше обеих SMA. B — выше SMA200. C — выше SMA50. D — ниже обеих. Равенство входит в верхнее состояние.")
-    st.dataframe(indicators.loc[start:, ["Dual Trend"]].iloc[::-1])
     model = st.selectbox("Модель для анализа просадок", list(qr.MODELS), format_func=qr.MODELS.get)
     st.dataframe(results[model][3], hide_index=True)
-    managed = st.selectbox("Модель для анализа экспозиции", ["M3", "M4"], format_func=qr.MODELS.get)
+    price_risk = drawdown_summary(history(close))
+    st.caption(f"QQQ · просадка цены от максимума периода: {price_risk['current_drawdown']:.2%}. Дивиденды в ценовой ряд не включены.")
+    if bars is not None:
+        market = bars.set_index(pd.to_datetime(bars.date)).sort_index().loc[start:end]
+        decline = high_low(market.high, market.low)
+        st.caption(f"QQQ · High → Low разных сессий: {decline.min():.2%}.")
+    st.subheader("Exposure")
+    managed = st.selectbox("Модель для анализа экспозиции", list(qr.MODELS), format_func=qr.MODELS.get)
     daily, _, summary, _ = results[managed]
-    st.line_chart(daily.loc[start:, ["Target", "Exposure"]] * 100, y_label="Экспозиция, %")
-    st.caption(f"Оборот за весь период {summary['Turnover']:.2f} × среднего капитала. "
+    st.line_chart(daily[["Target", "Exposure"]] * 100, y_label="Экспозиция, %")
+    st.caption(f"Оборот за выбранный период {summary['Turnover']:.2f} × среднего капитала. "
                f"Условные издержки {summary['Costs_USD']:,.2f} USD.")
+    st.subheader("RV21")
+    st.line_chart(rv21 * 100, y_label="Годовая волатильность, %")
 with tab_events:
+    st.subheader("Trade History")
     model = st.selectbox("Модель в журнале", list(qr.MODELS), format_func=qr.MODELS.get)
     operations = results[model][1]
-    filtered = operations.loc[operations.Date.ge(pd.Timestamp(start))] if not operations.empty else operations
+    filtered = operations
     st.caption(f"Операций в окне {len(filtered)}. Сокращения и наращивания долей учитываются отдельно.")
     st.dataframe(filtered.iloc[::-1], hide_index=True)
     st.download_button("Скачать CSV операций модели", filtered.to_csv(index=False),
-                       f"{model}_{rate}bps_{end}_{checksum[:12]}.csv", mime="text/csv")
+                       f"{model}_{rate}bps_{start}_{end}_{checksum[:12]}.csv", mime="text/csv")
+
+    if bars is not None:
+        with st.expander("График сигналов и журнал SMA · legacy v2.6"):
+            render_legacy_details(bars, "QQQ", DATA / "sma_strategy_ledger.jsonl",
+                                  start=start, end=end, bps=rate)

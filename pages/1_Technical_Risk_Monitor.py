@@ -117,15 +117,3 @@ changes=hist[(hist['Состояние']!=hist['Предыдущее'])&(hist['�
 st.dataframe(changes.head(40).drop(columns='Предыдущее'),hide_index=True,use_container_width=True)
 st.download_button('Скачать историю сигналов',hist.drop(columns='Предыдущее').to_csv(index=False).encode('utf-8-sig'),file_name=f'{ticker}_signal_history.csv',mime='text/csv')
 st.caption('Сигналы коррелируют: семь голосов не равны семи независимым источникам. Историческая эффективность сигналов требует отдельной валидации; сегодняшняя вселенная акций создаёт survivorship bias.')
-
-from engine.research_instruments import RESEARCH
-from engine.sma_strategy_ui import render as render_sma_monitor
-
-@st.cache_data(max_entries=1, show_spinner=False)
-def research_bars(csv_bytes):
-    parts = (chunk.loc[chunk.ticker.eq(RESEARCH)]
-             for chunk in pd.read_csv(io.BytesIO(csv_bytes), compression=archive_compression(csv_bytes), chunksize=100_000))
-    return pd.concat(parts, ignore_index=True)
-
-render_sma_monitor(research_bars(csv_bytes), RESEARCH, source,
-                   archive.with_name('sma_strategy_ledger.jsonl'), published=upload is None)

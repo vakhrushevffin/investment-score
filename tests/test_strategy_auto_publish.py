@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from scripts.publish_strategy_update import CONTENT, REPORT, TARGET_REF, publish
+from scripts.publish_strategy_update import CONTENT, RELEASE_REF, REPORT, TARGET_REF, publish
 
 BRANCH = TARGET_REF.rsplit("/", 1)[-1]
 
@@ -64,6 +64,16 @@ class StrategyAutoPublishTests(unittest.TestCase):
         duplicate = publish(self.candidate, self.checkout, head)
         self.assertEqual(duplicate["result"], "UNCHANGED")
         self.assertEqual(self.tip(TARGET_REF), head)
+
+    def test_v271_writes_only_release_branch(self):
+        self.git("branch", RELEASE_REF.rsplit("/", 1)[-1])
+        self.git("push", "origin", RELEASE_REF)
+        result = publish(self.candidate, self.checkout, self.base, target_ref=RELEASE_REF)
+        self.assertEqual(self.tip(RELEASE_REF), result["head"])
+        for branch in (TARGET_REF, "refs/heads/main", "refs/heads/investment-score-v2.6.2"):
+            self.assertEqual(self.tip(branch), self.base)
+        with self.assertRaisesRegex(ValueError, "Unexpected publication target"):
+            publish(self.candidate, self.checkout, result["head"], target_ref="refs/heads/main")
 
     def test_rejected_verification_does_not_touch_branch(self):
         self.verify.side_effect = ValueError("corrupted candidate")

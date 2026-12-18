@@ -12,15 +12,17 @@ from engine.research_instruments import RESEARCH
 from engine.sma_strategy import prepare
 
 
-def stage(registry, archive, prior_ledger, output, *, fetch=safe.fetch_one, now=None):
+def stage(registry, archive, prior_ledger, output, *, fetch=safe.fetch_one, now=None, retry_delays=()):
     clock = pd.Timestamp.now(tz="UTC") if now is None else pd.Timestamp(now)
     output.mkdir(parents=True, exist_ok=False)
+    source_hash = None
     try:
         source_hash = publisher.digest(archive)
         ledger_hash = publisher.digest(prior_ledger) if prior_ledger.exists() else None
-        if safe.run(registry, archive, output, 45, 7, fetch, research=True, now=clock):
+        if safe.run(registry, archive, output, 45, 7, fetch, research=True, now=clock, retry_delays=retry_delays):
             raise ValueError("Price loader failed; see errors.csv")
-        report = publisher.validate(archive, registry, output, source_hash, clock, fetch, research=True)
+        verifier = safe.verification_fetch(fetch, output / "verification_attempts.jsonl", retry_delays) if retry_delays else fetch
+        report = publisher.validate(archive, registry, output, source_hash, clock, verifier, research=True)
         price = output / "daily_prices.csv.gz"
         shutil.copyfile(output / "publish_daily_prices.csv.gz" if
                         report["appended_rows"] or report["revised_rows"] else archive, price)
@@ -42,7 +44,8 @@ def stage(registry, archive, prior_ledger, output, *, fetch=safe.fetch_one, now=
         (output / "research_update.json").write_text(json.dumps(stats, indent=2))
     except Exception as error:
         (output / "research_update.json").write_text(json.dumps(
-            {"result": "ERROR", "attempt": clock.isoformat(), "error": str(error)[:500]}, indent=2))
+            {"result": "ERROR", "attempt": clock.isoformat(), "source_archive_sha256": source_hash,
+             "error": str(error)[:500]}, indent=2))
         raise
     return stats
 
