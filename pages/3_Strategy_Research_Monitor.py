@@ -23,7 +23,7 @@ def calculate(path, checksum, start, end, rate, contract, models, capital, engin
     if file_hash(path) != checksum:
         raise ValueError("Снимок изменился во время чтения")
     q = read_snapshot(path, start, end)
-    return qr.run(q, rate, start=start, end=end), qr.signals(q).loc[start:end, "RV21"], q.close.loc[start:end]
+    return qr.run(q, rate, start=start, end=end), qr.signals(q).loc[start:end, "RV21"], q.close
 
 
 @st.cache_data(max_entries=2, show_spinner=False)
@@ -84,8 +84,9 @@ try:
     if position >= len(dates) or dates[position] >= pd.Timestamp(end):
         raise ValueError("Недостаточно сессий в выбранном периоде")
     start = dates[position].date().isoformat()
-    results, rv21, close = calculate(path, checksum, start, end, rate,
+    results, rv21, full_close = calculate(path, checksum, start, end, rate,
                                       (qr.CONTRACT, qr.METHODOLOGY), tuple(qr.MODELS.items()), qr.CAPITAL, file_hash(Path(qr.__file__)))
+    close = full_close.loc[start:end]
     bars = legacy_bars(price_archive, manifest["source_archive_sha256"]) if source == "Опубликованные данные" and same_archive else None
 except (OSError, ValueError, KeyError, EOFError) as error:
     st.error(f"Проверенный результат для выбранного снимка недоступен. {error}")
@@ -152,8 +153,15 @@ with tab_events:
     st.subheader("Сделки QQQ")
     model = st.selectbox("Стратегия в журнале", list(qr.MODELS), format_func=qr.MODELS.get)
     operations = results[model][1]
-    st.caption("Линия — цена закрытия QQQ. Треугольники показывают модельные сделки по цене открытия в день исполнения, включая частичные изменения позиции.")
-    display_chart(trades_chart(close, operations, model, qr.MODELS[model]), "QQQ, USD")
+    st.caption("QQQ — закрытие. SMA50 и SMA200 рассчитаны с предысторией. Треугольники — модельные сделки по цене открытия, включая частичные изменения позиции.")
+    chart = trades_chart(close, operations, model, qr.MODELS[model])
+    for window, key in ((50, "M1"), (200, "M2")):
+        average = full_close.rolling(window).mean().loc[start:end]
+        chart.add_scatter(x=average.index, y=average, mode="lines", name=f"SMA{window}",
+                          line=dict(color=STRATEGY_COLORS[key], width=1.8))
+    # Keep execution markers above both moving averages.
+    chart.data = chart.data[:1] + chart.data[-2:] + chart.data[1:-2]
+    display_chart(chart, "QQQ, USD")
     if operations.empty:
         st.info("В выбранном периоде сделок нет.")
     filtered = operations

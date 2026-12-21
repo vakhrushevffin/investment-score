@@ -27,7 +27,7 @@ def render_legacy_details(history, ticker, ledger_path, *, start, end, bps):
     st.caption('Архив исходных сигналов SMA и статусов регистрации. Границы фильтруют события существовавшего legacy-журнала.')
     st.subheader('Price & SMA Chart')
     chart = go.Figure()
-    chart.add_scatter(x=q.loc[start:].index, y=q.loc[start:,'close'], name='Close', line_color=STRATEGY_COLORS['M0'])
+    chart.add_scatter(x=q.loc[start:].index, y=q.loc[start:,'close'], name='Close', line_color='#404040')
     for name in ('SMA50','SMA200'):
         curve, events, sma = result[name]
         sma = sma.loc[start:]
@@ -86,7 +86,7 @@ def display_chart(fig, axis):
 def trades_chart(close, operations, model, label):
     fig = go.Figure()
     fig.add_scatter(x=close.index, y=close, name="QQQ · закрытие", mode="lines",
-                    line=dict(color=STRATEGY_COLORS[model], width=1.6))
+                    line=dict(color='#404040', width=1.6))
     for side, title, symbol, color in [
         ("BUY", "Покупка", "triangle-up", "#09833F"),
         ("SELL", "Продажа", "triangle-down", "#D1242F"),

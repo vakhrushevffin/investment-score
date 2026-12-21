@@ -109,7 +109,7 @@ with col2:
   rows.append({'Индикатор':name,'Светофор':'🔴 Красный' if pd.notna(v) and not bool(v) else ('🟢 Зелёный' if pd.notna(v) else '⚪ Недостаточно данных'),'Условие красного':explain})
  st.dataframe(pd.DataFrame(rows),hide_index=True,use_container_width=True)
 prices=c[ticker].loc[:d].tail(450);sma=ma200[ticker].reindex(prices.index)
-fig=go.Figure();fig.add_trace(go.Scatter(x=prices.index,y=prices,name='Adj close'));fig.add_trace(go.Scatter(x=sma.index,y=sma,name='SMA200'));fig.update_layout(height=360,margin=dict(l=10,r=10,t=25,b=10),title=f'{ticker}: цена и SMA200');st.plotly_chart(fig,use_container_width=True)
+fig=go.Figure();fig.add_trace(go.Scatter(x=prices.index,y=prices,name='Adj close',line_color='#404040'));fig.add_trace(go.Scatter(x=sma.index,y=sma,name='SMA200'));fig.update_layout(height=360,margin=dict(l=10,r=10,t=25,b=10),title=f'{ticker}: цена и SMA200');st.plotly_chart(fig,use_container_width=True)
 st.subheader('История предупреждений')
 hist=pd.DataFrame({'Дата':state.index,'Состояние':state[ticker].values,'Красных':reds[ticker].values})
 hist['Предыдущее']=hist['Состояние'].shift(1)

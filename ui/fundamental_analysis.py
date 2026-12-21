@@ -106,7 +106,7 @@ with page[1]:
             hist=hist.loc[hist.index>=hist.index.max()-pd.DateOffset(years=2)]
             if hist.empty:raise ValueError('Источник не вернул цены')
             close=hist['adj_close'];chart=go.Figure()
-            chart.add_trace(go.Scatter(x=close.index,y=close,name='Цена'))
+            chart.add_trace(go.Scatter(x=close.index,y=close,name='Цена',line_color='#404040'))
             chart.add_trace(go.Scatter(x=close.index,y=close.rolling(50).mean(),name='SMA50'))
             chart.add_trace(go.Scatter(x=close.index,y=close.rolling(200).mean(),name='SMA200'))
             st.plotly_chart(chart,use_container_width=True)
