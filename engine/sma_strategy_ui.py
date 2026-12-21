@@ -66,8 +66,8 @@ def render_legacy_details(history, ticker, ledger_path, *, start, end, bps):
 
 
 STRATEGY_COLORS = {
-    "M0": "#000000", "M1": "#165DCC", "M2": "#D1242F",
-    "M3": "#884724", "M4": "#148043",
+    "M0": "#828B98", "M1": "#165DCC", "M2": "#D1242F",
+    "M3": "#159AC7", "M4": "#D85B98",
 }
 
 
