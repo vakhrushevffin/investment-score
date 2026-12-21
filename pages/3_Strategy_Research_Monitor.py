@@ -10,7 +10,7 @@ from engine.historical_analytics import high_low
 
 from engine import strategy_research as qr
 from engine.drawdown import history, summary as drawdown_summary
-from engine.sma_strategy_ui import render_legacy_details
+from engine.sma_strategy_ui import render_legacy_details, STRATEGY_COLORS, display_chart, trades_chart
 from engine.research_freshness import session_state
 from engine.strategy_publication import file_hash, published_snapshot, read_snapshot
 
@@ -93,13 +93,13 @@ except (OSError, ValueError, KeyError, EOFError) as error:
 
 st.caption(f"Период расчёта {pd.Timestamp(start):%d.%m.%Y}–{pd.Timestamp(end):%d.%m.%Y} · начальный капитал {qr.CAPITAL:,.0f} USD")
 labels = list(qr.MODELS.values())
-selection = st.multiselect("Модели на графиках", labels, default=labels)
+selection = st.multiselect("Торговые стратегии на графиках", labels, default=labels)
 show = {model: result for model, result in results.items() if qr.MODELS[model] in selection}
-tab_summary, tab_risk, tab_events = st.tabs(["Модели", "Риск и экспозиция", "Модельные операции"])
+tab_summary, tab_risk, tab_events = st.tabs(["Торговые стратегии", "Риск и экспозиция", "Сделки"])
 with tab_summary:
     rows = []
     for model, (daily, _, summary, _) in results.items():
-        rows.append({"Модель": qr.MODELS[model], "Капитал, USD": summary["End_USD"],
+        rows.append({"Стратегия": qr.MODELS[model], "Капитал, USD": summary["End_USD"],
                      "Доходность, %": summary["Total_Return"] * 100, "CAGR, %": summary["CAGR"] * 100,
                      "Max DD, %": summary["Max_Drawdown"] * 100, "Текущая просадка, %": daily.Drawdown.iloc[-1] * 100,
                      "Calmar": summary["Calmar"], "Sharpe": summary["Sharpe"],
@@ -113,19 +113,22 @@ with tab_summary:
         chart = go.Figure()
         for model, (daily, _, _, _) in show.items():
             name = qr.MODELS[model]
-            chart.add_scatter(x=daily.index, y=daily.Equity_USD, name=name)
+            chart.add_scatter(x=daily.index, y=daily.Equity_USD, name=name, line_color=STRATEGY_COLORS[model])
             if show_hwm:
                 chart.add_scatter(x=daily.index, y=daily.Peak_USD, name=f"{name} HWM",
-                                  line={"dash": "dot"})
+                                  line={"dash": "dot", "color": STRATEGY_COLORS[model]})
         # The initial marker belongs to the first real session, before any fill.
         chart.add_scatter(x=[pd.Timestamp(start)], y=[qr.CAPITAL], mode="markers",
-                          name="До первой операции")
-        chart.update_layout(yaxis_title="USD")
-        st.plotly_chart(chart, use_container_width=True)
+                          marker_color="#64748B", name="До первой операции")
+        display_chart(chart, "USD")
         st.subheader("Drawdown Analytics")
-        st.line_chart(pd.DataFrame({qr.MODELS[m]: r[0].Drawdown * 100 for m, r in show.items()}))
+        drawdowns = go.Figure()
+        for m, result in show.items():
+            dd = result[0].Drawdown * 100
+            drawdowns.add_scatter(x=dd.index, y=dd, name=qr.MODELS[m], line_color=STRATEGY_COLORS[m])
+        display_chart(drawdowns, "Просадка, %")
 with tab_risk:
-    model = st.selectbox("Модель для анализа просадок", list(qr.MODELS), format_func=qr.MODELS.get)
+    model = st.selectbox("Стратегия для анализа просадок", list(qr.MODELS), format_func=qr.MODELS.get)
     st.dataframe(results[model][3], hide_index=True)
     price_risk = drawdown_summary(history(close))
     st.caption(f"QQQ · просадка цены от максимума периода: {price_risk['current_drawdown']:.2%}. Дивиденды в ценовой ряд не включены.")
@@ -134,21 +137,29 @@ with tab_risk:
         decline = high_low(market.high, market.low)
         st.caption(f"QQQ · High → Low разных сессий: {decline.min():.2%}.")
     st.subheader("Exposure")
-    managed = st.selectbox("Модель для анализа экспозиции", list(qr.MODELS), format_func=qr.MODELS.get)
+    managed = st.selectbox("Стратегия для анализа экспозиции", list(qr.MODELS), format_func=qr.MODELS.get)
     daily, _, summary, _ = results[managed]
-    st.line_chart(daily[["Target", "Exposure"]] * 100, y_label="Экспозиция, %")
+    exposure = go.Figure()
+    for field, label, dash in [("Target", "Целевая", "dot"), ("Exposure", "Фактическая", "solid")]:
+        exposure.add_scatter(x=daily.index, y=daily[field] * 100, name=label,
+                             line=dict(color=STRATEGY_COLORS[managed], dash=dash))
+    display_chart(exposure, "Экспозиция, %")
     st.caption(f"Оборот за выбранный период {summary['Turnover']:.2f} × среднего капитала. "
                f"Условные издержки {summary['Costs_USD']:,.2f} USD.")
     st.subheader("RV21")
-    st.line_chart(rv21 * 100, y_label="Годовая волатильность, %")
+    display_chart(go.Figure(go.Scatter(x=rv21.index, y=rv21 * 100, name="RV21", line_color="#475569")), "Годовая волатильность, %")
 with tab_events:
-    st.subheader("Trade History")
-    model = st.selectbox("Модель в журнале", list(qr.MODELS), format_func=qr.MODELS.get)
+    st.subheader("Сделки QQQ")
+    model = st.selectbox("Стратегия в журнале", list(qr.MODELS), format_func=qr.MODELS.get)
     operations = results[model][1]
+    st.caption("Линия — цена закрытия QQQ. Треугольники показывают модельные сделки по цене открытия в день исполнения, включая частичные изменения позиции.")
+    display_chart(trades_chart(close, operations, model, qr.MODELS[model]), "QQQ, USD")
+    if operations.empty:
+        st.info("В выбранном периоде сделок нет.")
     filtered = operations
-    st.caption(f"Операций в окне {len(filtered)}. Сокращения и наращивания долей учитываются отдельно.")
+    st.caption(f"Сделок в периоде {len(filtered)}. Сокращения и наращивания долей учитываются отдельно.")
     st.dataframe(filtered.iloc[::-1], hide_index=True)
-    st.download_button("Скачать CSV операций модели", filtered.to_csv(index=False),
+    st.download_button("Скачать CSV сделок стратегии", filtered.to_csv(index=False),
                        f"{model}_{rate}bps_{start}_{end}_{checksum[:12]}.csv", mime="text/csv")
 
     if bars is not None:

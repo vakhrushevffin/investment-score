@@ -27,18 +27,18 @@ def render_legacy_details(history, ticker, ledger_path, *, start, end, bps):
     st.caption('Архив исходных сигналов SMA и статусов регистрации. Границы фильтруют события существовавшего legacy-журнала.')
     st.subheader('Price & SMA Chart')
     chart = go.Figure()
-    chart.add_scatter(x=q.loc[start:].index, y=q.loc[start:,'close'], name='Close')
+    chart.add_scatter(x=q.loc[start:].index, y=q.loc[start:,'close'], name='Close', line_color=STRATEGY_COLORS['M0'])
     for name in ('SMA50','SMA200'):
         curve, events, sma = result[name]
         sma = sma.loc[start:]
-        chart.add_scatter(x=sma.index,y=sma,name=name)
+        chart.add_scatter(x=sma.index,y=sma,name=name,line_color=STRATEGY_COLORS['M1' if name=='SMA50' else 'M2'])
         if st.checkbox(f'Маркеры {name}', value=True):
             rows = [e for e in events if e['event_kind']=='CROSS' and start <= e['event_date'] <= end]
             chart.add_scatter(x=[e['event_date'] for e in rows],y=[e['event_close'] for e in rows],
-                              mode='markers',name=f'{name} · событие',
+                              mode='markers',marker_color=STRATEGY_COLORS['M1' if name=='SMA50' else 'M2'],name=f'{name} · событие',
                               text=[f"{e['side']} | модельное исполнение: {e.get('execution_date','—')} | {e['status']}" for e in rows],
                               hovertemplate='%{x}<br>%{text}<extra></extra>')
-    st.plotly_chart(chart)
+    display_chart(chart, "QQQ, USD")
     table = pd.DataFrame([e for r in result.values() for e in r[1]]).sort_values('event_date',ascending=False)
     table['new'] = table.id.isin(checkpoint['new'] if checkpoint else [])
     table['registered_at'] = table.id.map(checkpoint.get('registered', {}) if checkpoint else {})
@@ -63,3 +63,44 @@ def render_legacy_details(history, ticker, ledger_path, *, start, end, bps):
                 st.download_button('Скачать версии журнала', '\n'.join(map(json.dumps, history)),
                                    file_name=f'{ticker}_sma_revisions.jsonl')
     st.download_button('Скачать журнал SMA CSV',shown.to_csv(index=False).encode('utf-8-sig'),file_name=f'{ticker}_sma.csv')
+
+
+STRATEGY_COLORS = {
+    "M0": "#000000", "M1": "#165DCC", "M2": "#D1242F",
+    "M3": "#884724", "M4": "#148043",
+}
+
+
+def display_chart(fig, axis):
+    fig.update_layout(
+        showlegend=True, yaxis_title=axis, height=465,
+        legend=dict(x=1.02, xanchor="left", y=1, yanchor="top",
+                    orientation="v", traceorder="normal", font=dict(size=11)),
+        margin=dict(l=10, r=10, t=15, b=15),
+        paper_bgcolor="white", plot_bgcolor="white", font_color="#18202A",
+        template="plotly_white", hovermode="closest",
+    )
+    st.plotly_chart(fig, theme=None, use_container_width=True)
+
+
+def trades_chart(close, operations, model, label):
+    fig = go.Figure()
+    fig.add_scatter(x=close.index, y=close, name="QQQ · закрытие", mode="lines",
+                    line=dict(color=STRATEGY_COLORS[model], width=1.6))
+    for side, title, symbol, color in [
+        ("BUY", "Покупка", "triangle-up", "#09833F"),
+        ("SELL", "Продажа", "triangle-down", "#D1242F"),
+    ]:
+        fills = operations.loc[operations["Side"] == side]
+        if fills.empty:
+            continue
+        fig.add_scatter(
+            x=fills["Date"], y=fills["Open"], name=title, mode="markers",
+            marker=dict(symbol=symbol, size=11, color=color, line=dict(color="white", width=0.8)),
+            customdata=fills[["Shares_Change", "Nominal", "Fee"]].to_numpy(),
+            hovertemplate=label + " · " + title + "<br>%{x|%d.%m.%Y} · $%{y:.2f}"
+                          "<br>Изменение позиции: %{customdata[0]:+.4f}"
+                          "<br>Объём: $%{customdata[1]:,.2f}"
+                          "<br>Издержки: $%{customdata[2]:,.2f}<extra></extra>",
+        )
+    return fig
