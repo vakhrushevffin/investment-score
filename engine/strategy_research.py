@@ -58,12 +58,15 @@ def describe(q):
                          .where(averages[200].notna())})
 
 
-def run(q, bps, start=START, end=END):
+def run(q, bps, start=START, end=END, *, vm20=False):
     require(bps in RATES, "Unsupported conditional cost scenario")
     indicator = signals(q)
+    if vm20:
+        for key in ("M3", "M4"):
+            indicator[key] = np.floor(indicator[key] * 5 + 0.5) / 5
     results = {}
     for model in MODELS:
-        daily, operations = simulate(q, indicator, model, bps, start, end)
+        daily, operations = simulate(q, indicator, model, bps, start, end, step_only=vm20 and model in ("M3", "M4"))
         episodes = episode_table(daily, model, CAPITAL)
         summary = metrics(daily, start, end)
         summary["Longest_Recovery"] = episodes.loc[~episodes.Censored, "Recovery_From_Trough"].max()
@@ -81,7 +84,7 @@ def signals(q):
                              RV21=rv), index=q.index)
 
 
-def simulate(q, indicator, model, bps, start, end):
+def simulate(q, indicator, model, bps, start, end, *, step_only=False):
     cash, reserve, qty = float(CAPITAL), 0., 0.
     fee = bps / 10000
     marks, ledger = [], []
@@ -94,6 +97,9 @@ def simulate(q, indicator, model, bps, start, end):
         asset = qty * op
         base = asset + cash
         gap = weight * base - asset if np.isfinite(weight) else 0.
+        # Allow drift until the target level changes, including full exits.
+        if step_only and marks and weight == marks[-1]["Target"]:
+            gap = 0.0
         change = gap / (1 + np.sign(gap) * weight * fee) if abs(gap) >= 1e-8 else 0.
         if change:
             cost = abs(change) * fee

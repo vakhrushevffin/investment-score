@@ -19,11 +19,11 @@ DATA = ROOT / "data"
 
 
 @st.cache_data(max_entries=4, show_spinner="Расчёт исторических моделей QQQ")
-def calculate(path, checksum, start, end, rate, contract, models, capital, engine_hash):
+def calculate(path, checksum, start, end, rate, contract, models, capital, engine_hash, vm20):
     if file_hash(path) != checksum:
         raise ValueError("Снимок изменился во время чтения")
     q = read_snapshot(path, start, end)
-    return qr.run(q, rate, start=start, end=end), qr.signals(q).loc[start:end, "RV21"], q.close
+    return qr.run(q, rate, start=start, end=end, vm20=vm20), qr.signals(q).loc[start:end, "RV21"], q.close
 
 
 @st.cache_data(max_entries=2, show_spinner=False)
@@ -46,7 +46,12 @@ def legacy_bars(path, checksum):
 
 
 st.title("Strategy Research Monitor")
-st.caption("QQQ · Research Validation Contract · QR-001.5.0")
+st.caption("QQQ · Историческое моделирование · QR-001.5.0 и расширение VM20")
+vm20 = st.radio("Volatility Managed", ["VM20 · шаг 20 п.п.", "VM · исходная"], horizontal=True).startswith("VM20")
+names = dict(qr.MODELS)
+if vm20:
+    names.update(M3="SMA50 VM20", M4="SMA200 VM20")
+    st.caption("Целевая доля от 0 до 100% с шагом 20 п.п. Позиция меняется только при смене уровня. Размер сделки может отличаться от шага. На полной контрольной истории сделок меньше, просадки глубже.")
 source = st.radio("Снимок", ["Опубликованные данные", "Контрольный QR-001.5.0"], horizontal=True)
 period = st.selectbox("Исторический период", ["Вся история", "1 год", "3 года", "5 лет", "10 лет"])
 rate = st.selectbox("Условные издержки, б.п.", qr.RATES)
@@ -85,7 +90,7 @@ try:
         raise ValueError("Недостаточно сессий в выбранном периоде")
     start = dates[position].date().isoformat()
     results, rv21, full_close = calculate(path, checksum, start, end, rate,
-                                      (qr.CONTRACT, qr.METHODOLOGY), tuple(qr.MODELS.items()), qr.CAPITAL, file_hash(Path(qr.__file__)))
+                                      (qr.CONTRACT, qr.METHODOLOGY), tuple(names.items()), qr.CAPITAL, file_hash(Path(qr.__file__)), vm20)
     close = full_close.loc[start:end]
     bars = legacy_bars(price_archive, manifest["source_archive_sha256"]) if source == "Опубликованные данные" and same_archive else None
 except (OSError, ValueError, KeyError, EOFError) as error:
@@ -93,14 +98,14 @@ except (OSError, ValueError, KeyError, EOFError) as error:
     st.stop()
 
 st.caption(f"Период расчёта {pd.Timestamp(start):%d.%m.%Y}–{pd.Timestamp(end):%d.%m.%Y} · начальный капитал {qr.CAPITAL:,.0f} USD")
-labels = list(qr.MODELS.values())
+labels = list(names.values())
 selection = st.multiselect("Торговые стратегии на графиках", labels, default=labels)
-show = {model: result for model, result in results.items() if qr.MODELS[model] in selection}
+show = {model: result for model, result in results.items() if names[model] in selection}
 tab_summary, tab_risk, tab_events = st.tabs(["Торговые стратегии", "Риск и экспозиция", "Сделки"])
 with tab_summary:
     rows = []
     for model, (daily, _, summary, _) in results.items():
-        rows.append({"Стратегия": qr.MODELS[model], "Капитал, USD": summary["End_USD"],
+        rows.append({"Стратегия": names[model], "Сделок": summary["Operations"], "Капитал, USD": summary["End_USD"],
                      "Доходность, %": summary["Total_Return"] * 100, "CAGR, %": summary["CAGR"] * 100,
                      "Max DD, %": summary["Max_Drawdown"] * 100, "Текущая просадка, %": daily.Drawdown.iloc[-1] * 100,
                      "Calmar": summary["Calmar"], "Sharpe": summary["Sharpe"],
@@ -113,7 +118,7 @@ with tab_summary:
         show_hwm = st.checkbox("Показать High Water Mark на графике капитала")
         chart = go.Figure()
         for model, (daily, _, _, _) in show.items():
-            name = qr.MODELS[model]
+            name = names[model]
             chart.add_scatter(x=daily.index, y=daily.Equity_USD, name=name, line_color=STRATEGY_COLORS[model])
             if show_hwm:
                 chart.add_scatter(x=daily.index, y=daily.Peak_USD, name=f"{name} HWM",
@@ -126,10 +131,10 @@ with tab_summary:
         drawdowns = go.Figure()
         for m, result in show.items():
             dd = result[0].Drawdown * 100
-            drawdowns.add_scatter(x=dd.index, y=dd, name=qr.MODELS[m], line_color=STRATEGY_COLORS[m])
+            drawdowns.add_scatter(x=dd.index, y=dd, name=names[m], line_color=STRATEGY_COLORS[m])
         display_chart(drawdowns, "Просадка, %")
 with tab_risk:
-    model = st.selectbox("Стратегия для анализа просадок", list(qr.MODELS), format_func=qr.MODELS.get)
+    model = st.selectbox("Стратегия для анализа просадок", list(names), format_func=names.get)
     st.dataframe(results[model][3], hide_index=True)
     price_risk = drawdown_summary(history(close))
     st.caption(f"QQQ · просадка цены от максимума периода: {price_risk['current_drawdown']:.2%}. Дивиденды в ценовой ряд не включены.")
@@ -138,7 +143,7 @@ with tab_risk:
         decline = high_low(market.high, market.low)
         st.caption(f"QQQ · High → Low разных сессий: {decline.min():.2%}.")
     st.subheader("Exposure")
-    managed = st.selectbox("Стратегия для анализа экспозиции", list(qr.MODELS), format_func=qr.MODELS.get)
+    managed = st.selectbox("Стратегия для анализа экспозиции", list(names), format_func=names.get)
     daily, _, summary, _ = results[managed]
     exposure = go.Figure()
     for field, label, dash in [("Target", "Целевая", "dot"), ("Exposure", "Фактическая", "solid")]:
@@ -151,24 +156,27 @@ with tab_risk:
     display_chart(go.Figure(go.Scatter(x=rv21.index, y=rv21 * 100, name="RV21", line_color="#475569")), "Годовая волатильность, %")
 with tab_events:
     st.subheader("Сделки QQQ")
-    model = st.selectbox("Стратегия в журнале", list(qr.MODELS), format_func=qr.MODELS.get)
+    model = st.selectbox("Стратегия в журнале", list(names), format_func=names.get)
     operations = results[model][1]
     st.caption("QQQ — закрытие. SMA50 и SMA200 рассчитаны с предысторией. Треугольники — модельные сделки по цене открытия, включая частичные изменения позиции.")
-    chart = trades_chart(close, operations, model, qr.MODELS[model])
+    chart = trades_chart(close, operations, model, names[model])
     for window, key in ((50, "M1"), (200, "M2")):
         average = full_close.rolling(window).mean().loc[start:end]
         chart.add_scatter(x=average.index, y=average, mode="lines", name=f"SMA{window}",
                           line=dict(color=STRATEGY_COLORS[key], width=1.8))
     # Keep execution markers above both moving averages.
     chart.data = chart.data[:1] + chart.data[-2:] + chart.data[1:-2]
+    chart.update_traces(selector=dict(name="QQQ · закрытие"), line_color="#404040")
     display_chart(chart, "QQQ, USD")
     if operations.empty:
         st.info("В выбранном периоде сделок нет.")
-    filtered = operations
+    filtered = operations.copy()
+    filtered.insert(0, "Стратегия", names[model])
+    filtered.insert(1, "Объём, % капитала", 100 * filtered.Nominal / filtered.Opening_Equity)
     st.caption(f"Сделок в периоде {len(filtered)}. Сокращения и наращивания долей учитываются отдельно.")
     st.dataframe(filtered.iloc[::-1], hide_index=True)
     st.download_button("Скачать CSV сделок стратегии", filtered.to_csv(index=False),
-                       f"{model}_{rate}bps_{start}_{end}_{checksum[:12]}.csv", mime="text/csv")
+                       f"{model}_{'VM20' if vm20 and model in ('M3', 'M4') else 'QR'}_{rate}bps_{start}_{end}_{checksum[:12]}.csv", mime="text/csv")
 
     if bars is not None:
         with st.expander("График сигналов и журнал SMA · legacy v2.6"):
