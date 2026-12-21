@@ -45,6 +45,46 @@ def legacy_bars(path, checksum):
     return qr.load_qqq(path)
 
 
+def history_card(ops, label, end):
+    """Summarize only fills already present in the selected historical simulation."""
+    through = pd.Timestamp(end)
+    title = f"QQQ · {label} · Историческая симуляция по {through:%d.%m.%Y}"
+    if ops.empty:
+        return f'<div style="background:#eef2f7;color:#334155;border-radius:12px;padding:18px">{title}<br><strong>За период сделок не было</strong></div>'
+    row = ops.iloc[-1]
+    date = pd.Timestamp(row.Date)
+    if date > through:
+        raise ValueError("Дата операции за пределами снимка")
+    text, color, bg = {"BUY": ("▲ Покупка", "#006443", "#E4F8EE"),
+                       "SELL": ("▼ Продажа", "#AD1839", "#FFEAF0")}[row.Side]
+    size = row.Nominal / row.Opening_Equity * 100
+    volume = f"{size:.2f}".replace(".", ",") + "%" if size >= .005 else "&lt;0,01%"
+    previous = 0 if len(ops) == 1 else ops.iloc[-2].Target
+    shift = 100 * (row.Target - previous)
+    if abs(shift) < .005:
+        change = "цель без изменений" if abs(shift) < 1e-10 else "сдвиг менее 0,01 п.п."
+    else:
+        change = f"{shift:+.2f} п.п.".replace(".", ",")
+    target = f"{previous:.2%} → {row.Target:.2%}".replace(".", ",")
+    if date < through:
+        heading = f"На {through:%d.%m.%Y} сделок не было"
+        detail = f"Последняя модельная сделка · {date:%d.%m.%Y} · {text}"
+        bg, color = "#F1F4F8", "#344054"
+    else:
+        heading = f"{text} · {date:%d.%m.%Y}"
+        detail = "Модельная сделка в последнюю сессию периода"
+    return (
+        f'<section style="margin:8px 0 18px;padding:18px 22px;background:{bg};border-left:5px solid {color};border-radius:12px;color:{color};line-height:1.6">'
+        f'<div style="font-size:14px;font-weight:600">{title}</div>'
+        f'<div style="font-size:clamp(19px,2vw,27px);font-weight:750">{heading}</div>'
+        f'<div style="font-weight:600">{detail}</div>'
+        f'<div style="display:flex;gap:6px 26px;flex-wrap:wrap;margin-top:8px;color:#182230">'
+        f'<span>Объём сделки <b>{volume}</b> капитала</span>'
+        f'<span>Целевая доля <b>{target}</b> ({change})</span>'
+        f'<span>Цена исполнения <b>${row.Open:,.2f}</b></span></div></section>'
+    )
+
+
 st.title("Strategy Research Monitor")
 st.caption("QQQ · Историческое моделирование · QR-001.5.0 и расширение VM20")
 vm20 = st.radio("Volatility Managed", ["VM20 · шаг 20 п.п.", "VM · исходная"], horizontal=True).startswith("VM20")
@@ -158,6 +198,7 @@ with tab_events:
     st.subheader("Сделки QQQ")
     model = st.selectbox("Стратегия в журнале", list(names), format_func=names.get)
     operations = results[model][1]
+    st.markdown(history_card(operations, names[model], end), unsafe_allow_html=True)
     st.caption("QQQ — закрытие. SMA50 и SMA200 рассчитаны с предысторией. Треугольники — модельные сделки по цене открытия, включая частичные изменения позиции.")
     chart = trades_chart(close, operations, model, names[model])
     for window, key in ((50, "M1"), (200, "M2")):
@@ -168,8 +209,6 @@ with tab_events:
     chart.data = chart.data[:1] + chart.data[-2:] + chart.data[1:-2]
     chart.update_traces(selector=dict(name="QQQ · закрытие"), line_color="#404040")
     display_chart(chart, "QQQ, USD")
-    if operations.empty:
-        st.info("В выбранном периоде сделок нет.")
     filtered = operations.copy()
     filtered.insert(0, "Стратегия", names[model])
     filtered.insert(1, "Объём, % капитала", 100 * filtered.Nominal / filtered.Opening_Equity)
