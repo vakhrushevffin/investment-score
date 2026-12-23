@@ -52,4 +52,4 @@ if __name__ == "__main__":
                 audit.sample(ticker)
             raise
     print(stage(args.registry, args.archive, args.ledger, args.previous_manifest, args.out, fetch=fetch, now=clock,
-                retry_delays=(60, 180, 300) if args.retry else ()))
+                retry_delays=(30,) if args.retry else ()))

@@ -96,7 +96,7 @@ def fetch_one(ticker, start, *, rate_retries=True, cutoff=None, observe=None):
     from yfinance.exceptions import YFRateLimitError
 
     for delay in ((0, 60) if rate_retries else (0,)):
-        time.sleep(delay or 2)
+        time.sleep(delay or (0.5 if cutoff is not None else 2))
         try:
             raw = yf.Ticker(ticker).history(
                 start=start, **({} if cutoff is None else {"end": (pd.Timestamp(cutoff) + pd.Timedelta(days=1)).date().isoformat()}),
@@ -235,7 +235,7 @@ def run(registry, archive, output, lookback_days, max_stale_days, fetch=fetch_on
             if delay:
                 sleep(delay)
             next_round = []
-            for ticker in pending_tickers:
+            for index, ticker in enumerate(pending_tickers):
                 began = dt.datetime.now(dt.timezone.utc).isoformat()
                 note = {'attempt': number, 'ticker': ticker, 'start_utc': began}
                 try:
@@ -258,14 +258,32 @@ def run(registry, archive, output, lookback_days, max_stale_days, fetch=fetch_on
                         next_round.append(ticker)
                 note['end_utc'] = dt.datetime.now(dt.timezone.utc).isoformat()
                 attempts.append(note)
+                # A batch-wide outage is likely if all five initial symbols lack
+                # both closes on the same required day. Retry the whole pending
+                # batch once, including the untouched suffix, before failing.
+                if research and retry_delays and index == 4 and len(next_round) == 5:
+                    prefix = attempts[-5:]
+                    if all(n['error'] == 'Nonfinite prices'
+                           and n['fields'] == 'close,adj_close'
+                           and n['dates'] == str(session_state(None, clock)[0].date())
+                           for n in prefix):
+                        rest = pending_tickers[5:]
+                        if rest:
+                            print(f"Missing closes for first five symbols, round {number}, "
+                                  f"deferring {len(rest)} symbols", flush=True)
+                            next_round.extend(rest)
+                            break
             pending_tickers = next_round
         additions = [by_ticker[ticker] for ticker in symbols if ticker in by_ticker]
         errors = [{'ticker': ticker, 'error': failures[ticker]} for ticker in symbols if ticker in failures]
         checks = [dict(ticker=ticker, status='PASS', appended_rows=len(by_ticker[ticker])-int(old.ticker.eq(ticker).sum()))
                   if ticker in by_ticker else dict(ticker=ticker, status='FAIL', appended_rows=0, error=failures[ticker])
+                  if ticker in failures else dict(ticker=ticker, status='SKIPPED', appended_rows=0, error='Batch stopped')
                   for ticker in symbols]
-        if errors:
-            raise ValueError(f'{len(errors)} ticker checks failed; no candidate archive produced')
+        skipped = len(symbols) - len(by_ticker) - len(errors)
+        if errors or skipped:
+            summary.update(checked=len(symbols)-skipped, skipped=skipped, passed=len(by_ticker))
+            raise ValueError(f'{len(errors)} ticker checks failed, {skipped} skipped; no candidate archive produced')
         candidate = pd.concat([old.loc[~old.ticker.isin(symbols)], *additions], ignore_index=True)
         candidate = candidate.sort_values(['ticker', 'date']).reset_index(drop=True)
         if list(candidate.columns) != archive_columns:
