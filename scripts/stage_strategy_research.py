@@ -43,13 +43,7 @@ if __name__ == "__main__":
     clock = pd.Timestamp.now(tz="UTC")
     cutoff, _, _ = session_state(None, clock)
     audit = Audit(args.out, clock, cutoff)
-    def fetch(ticker, start):
-        try:
-            return safe.fetch_one(ticker, start, rate_retries=not args.retry,
-                                  cutoff=cutoff, observe=audit.record)
-        except ValueError as exc:
-            if str(exc) == "Nonfinite prices":
-                audit.sample(ticker)
-            raise
+    from scripts.daily_history import DailyHistory
+    fetch = DailyHistory(cutoff, audit)
     print(stage(args.registry, args.archive, args.ledger, args.previous_manifest, args.out, fetch=fetch, now=clock,
                 retry_delays=(30,) if args.retry else ()))
