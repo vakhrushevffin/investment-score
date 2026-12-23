@@ -82,4 +82,5 @@ jobs:
             /tmp/strategy-stage/errors.csv
             /tmp/strategy-stage/ticker_checks.csv
             /tmp/strategy-stage/retry_attempts.csv
+            /tmp/strategy-stage/provider_audit.jsonl
             /tmp/strategy-stage/verification_attempts.jsonl
