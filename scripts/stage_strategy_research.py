@@ -37,7 +37,19 @@ if __name__ == "__main__":
         parser.add_argument("--" + key, type=Path, required=True)
     parser.add_argument("--retry", action="store_true")
     args = parser.parse_args()
+    import pandas as pd
+    from engine.research_freshness import session_state
+    from scripts.provider_audit import Audit
+    clock = pd.Timestamp.now(tz="UTC")
+    cutoff, _, _ = session_state(None, clock)
+    audit = Audit(args.out, clock, cutoff)
     def fetch(ticker, start):
-        return safe.fetch_one(ticker, start, rate_retries=not args.retry)
-    print(stage(args.registry, args.archive, args.ledger, args.previous_manifest, args.out, fetch=fetch,
+        try:
+            return safe.fetch_one(ticker, start, rate_retries=not args.retry,
+                                  cutoff=cutoff, observe=audit.record)
+        except ValueError as exc:
+            if str(exc) == "Nonfinite prices":
+                audit.sample(ticker)
+            raise
+    print(stage(args.registry, args.archive, args.ledger, args.previous_manifest, args.out, fetch=fetch, now=clock,
                 retry_delays=(60, 180, 300) if args.retry else ()))

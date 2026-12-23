@@ -91,7 +91,7 @@ def load_archive(path):
     return old
 
 
-def fetch_one(ticker, start, *, rate_retries=True):
+def fetch_one(ticker, start, *, rate_retries=True, cutoff=None, observe=None):
     import yfinance as yf
     from yfinance.exceptions import YFRateLimitError
 
@@ -99,7 +99,8 @@ def fetch_one(ticker, start, *, rate_retries=True):
         time.sleep(delay or 2)
         try:
             raw = yf.Ticker(ticker).history(
-                start=start, auto_adjust=False, actions=True, raise_errors=True, timeout=15,
+                start=start, **({} if cutoff is None else {"end": (pd.Timestamp(cutoff) + pd.Timedelta(days=1)).date().isoformat()}),
+                auto_adjust=False, actions=True, raise_errors=True, timeout=15,
             )
             break
         except YFRateLimitError:
@@ -119,6 +120,14 @@ def fetch_one(ticker, start, *, rate_retries=True):
     x['date'] = pd.to_datetime(x.date, errors='coerce').dt.tz_localize(None).dt.normalize()
     for c in NUM:
         x[c] = pd.to_numeric(x[c], errors='coerce')
+    if cutoff is not None:
+        if x.date.isna().any():
+            raise ValueError("Invalid provider date")
+        if observe is not None:
+            observe(ticker, x)
+        x = x.loc[x.date <= pd.Timestamp(cutoff)].copy()
+        if x.empty:
+            raise ValueError("Empty Yahoo response")
     # Keep available corporate-action columns for candidate schema alignment.
     return normalize(x)
 
