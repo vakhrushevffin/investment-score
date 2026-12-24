@@ -1,0 +1,31 @@
+name: QR-006 Integration Tests
+
+on:
+  push:
+    branches:
+      - qr006-integration
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  integration:
+    if: github.ref == 'refs/heads/qr006-integration'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Run regression and QR-006 tests
+        run: python -m unittest discover -s tests -v
