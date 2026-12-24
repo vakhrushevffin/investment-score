@@ -2,6 +2,11 @@ name: QR-006 Twelve Data Provider Test
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - qr006-integration
+    paths:
+      - '.github/workflows/qr006_provider_test.yml'
 
 permissions:
   contents: read
