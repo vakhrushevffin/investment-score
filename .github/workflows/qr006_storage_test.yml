@@ -1,0 +1,96 @@
+name: QR-006 Private Storage Test
+
+on:
+  push:
+    branches:
+      - qr006-integration
+    paths:
+      - '.github/workflows/qr006_storage_test.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qr006-storage-test
+  cancel-in-progress: false
+
+jobs:
+  storage-test:
+    if: github.ref == 'refs/heads/qr006-integration'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Test private archive
+        env:
+          GH_TOKEN: ${{ secrets.QR006_ARCHIVE_TOKEN }}
+          QR006_ARCHIVE_REPO: ${{ vars.QR006_ARCHIVE_REPO }}
+        run: |
+          python - <<'PY'
+          import json
+          import tempfile
+          from pathlib import Path
+          import pandas as pd
+
+          from scripts.private_archive_job import run, private_repo
+          from engine.live_research import store, verify, sha
+          import os
+
+          name = os.environ['QR006_ARCHIVE_REPO']
+          private_repo(name, json.loads(run('gh', 'api', 'repos/' + name)))
+
+          with tempfile.TemporaryDirectory() as tmp:
+              repo = Path(tmp) / 'archive'
+              run('gh', 'auth', 'setup-git')
+              run('gh', 'repo', 'clone', name, str(repo), '--', '--depth=1')
+
+              root = repo / 'integration-tests'
+              root.mkdir(mode=0o700, exist_ok=True)
+              root.chmod(0o700)
+
+              frame = pd.DataFrame([
+                  {'ticker': 'SYNTHETIC', 'close': 100,
+                   'observation_type': 'TEST_ONLY'}
+              ])
+              meta = {
+                  'session': '2000-01-01',
+                  'example': True,
+                  'input_hashes': {},
+                  'methodology_hashes': {},
+                  'observation_type': 'TEST_ONLY'
+              }
+
+              path = store(root, frame, meta)
+              before = sha(path / 'manifest.json')
+              assert store(root, frame, meta) == path
+              assert sha(path / 'manifest.json') == before
+              assert verify(path)['rows'] == 1
+
+              run('git', 'add', '--', 'integration-tests', cwd=repo)
+              if run('git', 'status', '--porcelain', cwd=repo):
+                  run('git', '-c', 'user.name=github-actions[bot]',
+                      '-c', 'user.email=41898282+github-actions[bot]@users.noreply.github.com',
+                      'commit', '-m', 'QR006 synthetic storage test', cwd=repo)
+                  private_repo(name, json.loads(run('gh', 'api', 'repos/' + name)))
+                  run('git', 'push', cwd=repo)
+
+              restored = Path(tmp) / 'restored'
+              run('gh', 'repo', 'clone', name, str(restored), '--', '--depth=1')
+              restored_path = restored / 'integration-tests' / '2000-01-01'
+              assert verify(restored_path)['rows'] == 1
+              assert sha(restored_path / 'manifest.json') == before
+
+              print('PRIVATE STORAGE TEST: PASS')
+          PY
