@@ -1,6 +1,7 @@
 """Conservative on-demand SEC/price update with per-metric audit trail."""
 import datetime as dt
 import time
+import hashlib
 import numpy as np
 import pandas as pd
 import requests
@@ -25,6 +26,8 @@ def refresh(df,email,progress=None,history=None, *, refresh_prices=True):
     for i,t in enumerate(out.index):
         if progress:progress(i/len(out),f'{t}: котировки и SEC')
         old=out.loc[t].copy(); flags=[]
+        # Separate attempt from successful data receipt. Retained fields keep old provenance.
+        out.at[t,'sec_attempt_utc']=dt.datetime.now(dt.timezone.utc).isoformat()
         if history is None and refresh_prices:
             try:
                 closes=yf.Ticker(t).history(period='18mo',auto_adjust=True)['Close'].dropna()
@@ -50,7 +53,10 @@ def refresh(df,email,progress=None,history=None, *, refresh_prices=True):
                 logs.append({'ticker':t,'source':'PRICE','metric':'price','result':'ERROR','details':str(e)[:180]})
         try:
             resp=session.get(f'https://data.sec.gov/api/xbrl/companyfacts/CIK{int(old["cik"]):010d}.json',timeout=35)
-            resp.raise_for_status();data=resp.json()
+            resp.raise_for_status(); received=dt.datetime.now(dt.timezone.utc).isoformat()
+            data=resp.json()
+            if int(data.get('cik', -1)) != int(old['cik']): raise ValueError('SEC CIK mismatch')
+            response_hash=hashlib.sha256(resp.content).hexdigest()
             orig={k:list(v) for k,v in sec.TAGS.items()}
             if t=='GOOGL':sec.TAGS['revenue']=['Revenues']
             if t in BROAD_CAPEX:sec.TAGS['capex']=['PaymentsToAcquireProductiveAssets']
@@ -103,8 +109,18 @@ def refresh(df,email,progress=None,history=None, *, refresh_prices=True):
             if t in SEC_BANK_REVIEW:flags.append('BANK_SEPARATE_MODEL_REQUIRED')
             out.at[t,'status']='REVIEW_REQUIRED' if flags else 'AUTOMATED_CHECK_ONLY'
             out.at[t,'flags']=';'.join(sorted(set(flags)))
+            out.at[t,'sec_retrieved_utc']=received
+            out.at[t,'sec_response_sha256']=response_hash
+            if t not in MULTICLASS:
+                out.at[t,'shares_retrieved_utc']=received
+                out.at[t,'shares_response_sha256']=response_hash
         except Exception as e:
             # Retain last successful observations and original dates; scorer rejects stale values.
+            # Roll back partially overwritten fundamental fields.
+            for field in old.index:
+                if field in ('status','flags','sec_attempt_utc'): continue
+                if field not in ('price','quote_date','sma50','sma200','rsi14','mom12_1','mom6_1','technical_pass'):
+                    out.at[t,field]=old[field]
             # Mark the refresh attempt as failed, never as validated.
             out.at[t,'status']='SEC_REFRESH_FAILED'
             out.at[t,'flags']='SEC_REFRESH_FAILED'
