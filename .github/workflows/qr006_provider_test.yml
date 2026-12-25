@@ -1,238 +1,142 @@
 name: QR-006 Twelve Data Provider Test
-
 on:
   workflow_dispatch:
   push:
-    branches:
-      - qr006-integration
-    paths:
-      - '.github/workflows/qr006_provider_test.yml'
-
+    branches: [qr006-integration]
+    paths: ['.github/workflows/qr006_provider_test.yml']
 permissions:
   contents: read
-
 concurrency:
   group: qr006-provider-test
   cancel-in-progress: false
-
 jobs:
   provider-test:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-
-      - name: Twelve Data API schema diagnostics
+      - name: Install calendar dependency
+        run: pip install 'exchange-calendars>=4.5,<5'
+      - name: Final price screening
         env:
           TWELVE_DATA_API_KEY: ${{ secrets.TWELVE_DATA_API_KEY }}
         shell: bash
         run: |
           python -u - <<'PY'
-          import json
-          import math
-          import os
-          import time
-          import urllib.parse
-          import urllib.request
-          import urllib.error
-          from datetime import datetime, date, timedelta
+          import csv, gzip, json, math, os, time
+          import urllib.request, urllib.parse, urllib.error
+          from datetime import datetime, timedelta
           from zoneinfo import ZoneInfo
+          import exchange_calendars as xc
+          import pandas as pd
 
-          key = os.environ.get("TWELVE_DATA_API_KEY")
-
+          key = os.environ.get('TWELVE_DATA_API_KEY')
           if not key:
-              raise SystemExit("API key is missing")
-
-          cutoff = (
-              datetime.now(ZoneInfo("America/New_York")).date()
-              - timedelta(days=1)
-          )
-
-          def request(endpoint, params):
-              query = urllib.parse.urlencode(
-                  {**params, "apikey": key}
-              )
-
-              url = (
-                  "https://api.twelvedata.com/"
-                  + endpoint + "?" + query
-              )
-
+              raise SystemExit('Missing API key')
+          with open('data/tickers.csv', newline='') as f:
+              symbols = sorted({r['ticker'].strip() for r in csv.DictReader(f)
+                                if r['enabled'].strip().lower() == 'true'} | {'SPY'})
+          if len(symbols) != 103:
+              raise SystemExit('Unexpected universe size')
+          cutoff = datetime.now(ZoneInfo('America/New_York')).date() - timedelta(days=1)
+          cal = xc.get_calendar('XNYS')
+          expected = {d.date().isoformat() for d in cal.sessions_in_range(
+              pd.Timestamp(cutoff - timedelta(days=500)), pd.Timestamp(cutoff))[-300:]}
+          if len(expected) != 300:
+              raise SystemExit('Calendar history incomplete')
+          print('EXPECTED LAST SESSION:', max(expected))
+          print('CALENDAR VERSION:', xc.__version__)
+          reference = {}
+          with gzip.open('data/daily_prices.csv.gz', 'rt', newline='') as f:
+              for r in csv.DictReader(f):
+                  if r['ticker'] in symbols and r['date'][:10] in expected:
+                      k = (r['ticker'], r['date'][:10])
+                      if k in reference:
+                          raise SystemExit('Duplicate reference key')
+                      try:
+                          c = float(r['close'])
+                          if math.isfinite(c) and c > 0:
+                              reference[k] = c
+                      except (ValueError, TypeError):
+                          pass
+          def request(endpoint, **params):
+              url = 'https://api.twelvedata.com/' + endpoint + '?' + urllib.parse.urlencode({**params, 'apikey': key})
               try:
-                  with urllib.request.urlopen(
-                      url, timeout=30
-                  ) as response:
-                      return json.load(response)
-
-              except urllib.error.HTTPError as exc:
-                  return {
-                      "status": "error",
-                      "code": exc.code
-                  }
-
-              except Exception as exc:
-                  return {
-                      "status": "error",
-                      "error_type": type(exc).__name__
-                  }
-
+                  with urllib.request.urlopen(url, timeout=25) as r:
+                      return json.load(r)
+              except urllib.error.HTTPError as e:
+                  return {'status':'error', 'code':e.code}
+              except Exception as e:
+                  return {'status':'error', 'code':type(e).__name__}
               finally:
                   time.sleep(9)
-
-          symbols = ("AAPL", "BRK.B", "SPY")
-          results = {}
-          events = {}
-
-          print("QR-006 PROVIDER DIAGNOSTICS V3")
-          print("CUTOFF:", cutoff)
-
-          for symbol in symbols:
-              result = request("time_series", {
-                  "symbol": symbol,
-                  "interval": "1day",
-                  "outputsize": 300,
-                  "end_date": cutoff.isoformat()
-              })
-
-              print("=" * 50)
-              print("SYMBOL:", symbol)
-              print("RESPONSE KEYS:", sorted(result.keys()))
-
-              if result.get("status") == "error":
-                  print("API ERROR CODE:", result.get("code"))
-                  print("ERROR TYPE:", result.get("error_type"))
-                  results[symbol] = False
-                  continue
-
-              meta = result.get("meta", {})
-              print("META KEYS:", sorted(meta.keys()))
-
-              for field in (
-                  "symbol", "currency", "exchange",
-                  "mic_code", "country",
-                  "exchange_timezone", "type"
-              ):
-                  print(
-                      field.upper() + ":",
-                      meta.get(field, "NOT_RETURNED")
-                  )
-
-              rows = result.get("values", [])
-              print("HISTORY ROWS:", len(rows))
-
-              dates = []
-              valid = True
-
+          def validate(result, symbol):
+              if result.get('status') == 'error':
+                  raise ValueError('API_ERROR_' + str(result.get('code','UNKNOWN')))
+              m = result['meta']
+              if m.get('symbol') != symbol or m.get('currency') != 'USD':
+                  raise ValueError('SYMBOL_OR_CURRENCY')
+              if m.get('mic_code') not in {'XNGS','XNYS','ARCX','XNAS','XNMS','XNCM','BATS','XASE'}:
+                  raise ValueError('UNRECOGNIZED_MIC')
+              if m.get('exchange_timezone') != 'America/New_York':
+                  raise ValueError('TIMEZONE')
+              if m.get('type') != ('ETF' if symbol == 'SPY' else 'Common Stock'):
+                  raise ValueError('INSTRUMENT_TYPE')
+              prices = {}
+              for r in result['values']:
+                  d = r['datetime']
+                  o,h,l,c,v = (float(r[k]) for k in ('open','high','low','close','volume'))
+                  if not all(map(math.isfinite,(o,h,l,c,v))) or not (0 < l <= min(o,c) <= max(o,c) <= h and v >= 0):
+                      raise ValueError('INVALID_OHLCV')
+                  if d in prices:
+                      raise ValueError('DUPLICATE_DATE')
+                  prices[d] = c
+              if set(prices) != expected:
+                  raise ValueError('SESSION_SET_MISMATCH')
+              return prices
+          passed = 0
+          failed = []
+          compared = 0
+          overlap = 0
+          deviations = 0
+          for ticker in symbols:
+              alias = {'BRK-B':'BRK.B'}.get(ticker,ticker)
+              result = request('time_series', symbol=alias, interval='1day', outputsize=300,
+                               end_date=cutoff.isoformat(), adjust='splits')
               try:
-                  for row in rows:
-                      d = date.fromisoformat(row["datetime"])
-
-                      o, h, l, c, v = [
-                          float(row[k]) for k in
-                          ("open", "high", "low",
-                           "close", "volume")
-                      ]
-
-                      if not all(map(math.isfinite,
-                                     (o, h, l, c, v))):
-                          valid = False
-
-                      if not (
-                          0 < l <= min(o, c)
-                          and max(o, c) <= h
-                          and v >= 0
-                      ):
-                          valid = False
-
-                      if d > cutoff:
-                          valid = False
-
-                      dates.append(d)
-
-              except Exception:
-                  valid = False
-
-              if dates:
-                  print("FIRST DATE:", min(dates))
-                  print("LAST DATE:", max(dates))
-
-              unique = len(set(dates)) == len(dates)
-
-              passed = (
-                  valid
-                  and unique
-                  and len(dates) >= 250
-                  and meta.get("symbol") == symbol
-                  and meta.get("currency") == "USD"
-                  and bool(meta.get("exchange"))
-              )
-
-              results[symbol] = passed
-
-              print("OHLCV:", "PASS" if valid else "FAIL")
-              print("UNIQUE DATES:", unique)
-              print("SCREENING:", "PASS" if passed else "FAIL")
-
-          for endpoint in ("dividends", "splits"):
-              for symbol in ("AAPL", "NVDA", "SPY"):
-                  result = request(endpoint, {
-                      "symbol": symbol
-                  })
-
-                  records = result.get(endpoint)
-
-                  available = (
-                      result.get("status") != "error"
-                      and isinstance(records, list)
-                  )
-
-                  events[(endpoint, symbol)] = available
-
-                  print("=" * 50)
-                  print("ENDPOINT:", endpoint)
-                  print("SYMBOL:", symbol)
-                  print("STATUS:", result.get("status"))
-                  print("CODE:", result.get("code"))
-                  print("RESPONSE KEYS:", sorted(result.keys()))
-                  print(
-                      "RECORD COUNT:",
-                      len(records)
-                      if isinstance(records, list)
-                      else "NOT_RETURNED"
-                  )
-                  print(
-                      "EVENT RESPONSE:",
-                      "AVAILABLE"
-                      if available
-                      else "UNCONFIRMED"
-                  )
-
-          print("=" * 50)
-          print("QR-006 DIAGNOSTIC SUMMARY")
-          print("PRICE SCREENING:", results)
-          print("PRICE CHECKS:", f"{sum(results.values())}/3")
-          print("EVENT CHECKS:", f"{sum(events.values())}/6")
-
-          for (endpoint, symbol), ok in events.items():
-              print(
-                  endpoint.upper(), symbol,
-                  "AVAILABLE" if ok else "UNCONFIRMED"
-              )
-
-          print("FULL UNIVERSE: NOT_TESTED")
-          print("IDENTITY VALIDATION: INCOMPLETE")
-          print("ARCHIVING RIGHTS: NOT_CONFIRMED")
-          print("LIVE ARCHIVING: DISABLED")
-
-          if not all(results.values()) or not all(events.values()):
-              raise SystemExit("Diagnostic checks incomplete")
-
-          print("SAMPLE DIAGNOSTICS: PASS")
+                  prices = validate(result, alias)
+                  diffs = [abs(c/reference[ticker,d]-1) for d,c in prices.items() if (ticker,d) in reference]
+                  overlap += len(diffs)
+                  compared += bool(diffs)
+                  deviations += sum(x > .001 for x in diffs)
+                  passed += 1
+                  print(ticker, 'PASS', 'overlap=', len(diffs), 'above_0.1pct=', sum(x > .001 for x in diffs))
+              except Exception as e:
+                  reason = str(e) if isinstance(e, ValueError) else type(e).__name__
+                  if not reason.replace('_','').isalnum() or len(reason)>80:
+                      reason = 'INVALID_RESPONSE'
+                  failed.append((ticker,reason))
+                  print(ticker,'FAIL',reason)
+              if passed == 0 and len(failed) >= 3:
+                  print('EARLY STOP: first three instruments failed')
+                  break
+          print('QR-006 PROVIDER TEST V4 SUMMARY')
+          print('COVERAGE:', f'{passed}/103')
+          print('FAILED:', failed)
+          print('REFERENCE SYMBOLS:', compared)
+          print('REFERENCE OVERLAP:', overlap)
+          print('REFERENCE DEVIATIONS ABOVE 0.1 PCT:', deviations)
+          print('REFERENCE COMPARISON: DIAGNOSTIC_ONLY')
+          print('ADJUSTMENT REQUEST: splits; EFFECT NOT INDEPENDENTLY VERIFIED')
+          print('CORPORATE EVENTS: INCOMPLETE (V3 2/6)')
+          print('ARCHIVING RIGHTS: NOT_CONFIRMED')
+          print('LIVE ARCHIVING: DISABLED')
+          if passed != 103:
+              raise SystemExit('Price screening incomplete')
+          print('PRICE SCREENING: PASS; FINAL ACCEPTANCE PENDING')
           PY
