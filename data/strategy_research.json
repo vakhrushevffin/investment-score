@@ -1,11 +1,11 @@
 {
   "contract": "research-validation",
   "files": {
-    "strategy_research_operations.csv.gz": "a3af46cd9dad1a2cc99b0f6863766f57a6078b5ee34667959cc43892df67cebf",
-    "strategy_research_qqq.csv.gz": "3c109f097f802b4053944f07421c31f7f74166d693cbb49af97b3d1d2ea1a5b8"
+    "strategy_research_operations.csv.gz": "247ea21e6d521aa4004c9c8fd2ba1d09b718e5ddbd7a4e6c63b6c189e99bba3a",
+    "strategy_research_qqq.csv.gz": "c5778e5c0606bf30a3627ba281512e7696d05d65413f7c7809029158cae1879f"
   },
   "methodology": "QR-001.5.0",
-  "source_archive_sha256": "d2b3b85365ebce9fd1e46bfd4a8dc7f65ebbc98e5d3e1b84df13f3604185ec91",
+  "source_archive_sha256": "2fa51945389e5e3cd34223c970b7b2790084824939e9de168a467c5df38b2b23",
   "start": "2000-01-03",
-  "through": "2026-12-23"
+  "through": "2026-12-24"
 }
