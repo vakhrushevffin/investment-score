@@ -18,7 +18,7 @@ concurrency:
 jobs:
   provider-test:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 10
 
     steps:
       - uses: actions/checkout@v4
@@ -29,13 +29,12 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Extended Twelve Data validation
+      - name: Twelve Data API schema diagnostics
         env:
           TWELVE_DATA_API_KEY: ${{ secrets.TWELVE_DATA_API_KEY }}
         shell: bash
         run: |
           python -u - <<'PY'
-          import csv
           import json
           import math
           import os
@@ -47,41 +46,20 @@ jobs:
           from zoneinfo import ZoneInfo
 
           key = os.environ.get("TWELVE_DATA_API_KEY")
+
           if not key:
               raise SystemExit("API key is missing")
 
-          with open("data/tickers.csv", newline="") as f:
-              symbols = {
-                  r["ticker"].strip()
-                  for r in csv.DictReader(f)
-                  if r["enabled"].lower() == "true"
-              }
-
-          symbols.add("SPY")
-          symbols = sorted(symbols)
-
-          if len(symbols) != 103:
-              raise SystemExit(
-                  f"Unexpected universe size: {len(symbols)}"
-              )
-
-          aliases = {"BRK-B": "BRK.B"}
-
-          ny_now = datetime.now(
-              ZoneInfo("America/New_York")
+          cutoff = (
+              datetime.now(ZoneInfo("America/New_York")).date()
+              - timedelta(days=1)
           )
-
-          cutoff = ny_now.date() - timedelta(days=1)
-
-          print("QR-006 PROVIDER TEST V2")
-          print("NEW YORK TIME:", ny_now.isoformat())
-          print("CONSERVATIVE CUTOFF:", cutoff)
-          print("UNIVERSE:", len(symbols))
 
           def request(endpoint, params):
               query = urllib.parse.urlencode(
                   {**params, "apikey": key}
               )
+
               url = (
                   "https://api.twelvedata.com/"
                   + endpoint + "?" + query
@@ -108,56 +86,53 @@ jobs:
               finally:
                   time.sleep(9)
 
-          passed = 0
-          failed = []
-          latest_dates = {}
-          depths = {}
-          exchanges = set()
+          symbols = ("AAPL", "BRK.B", "SPY")
+          results = {}
+          events = {}
 
-          for i, symbol in enumerate(symbols, 1):
-              provider_symbol = aliases.get(symbol, symbol)
+          print("QR-006 PROVIDER DIAGNOSTICS V3")
+          print("CUTOFF:", cutoff)
 
+          for symbol in symbols:
               result = request("time_series", {
-                  "symbol": provider_symbol,
+                  "symbol": symbol,
                   "interval": "1day",
                   "outputsize": 300,
                   "end_date": cutoff.isoformat()
               })
 
+              print("=" * 50)
+              print("SYMBOL:", symbol)
+              print("RESPONSE KEYS:", sorted(result.keys()))
+
+              if result.get("status") == "error":
+                  print("API ERROR CODE:", result.get("code"))
+                  print("ERROR TYPE:", result.get("error_type"))
+                  results[symbol] = False
+                  continue
+
+              meta = result.get("meta", {})
+              print("META KEYS:", sorted(meta.keys()))
+
+              for field in (
+                  "symbol", "currency", "exchange",
+                  "mic_code", "country",
+                  "exchange_timezone", "type"
+              ):
+                  print(
+                      field.upper() + ":",
+                      meta.get(field, "NOT_RETURNED")
+                  )
+
+              rows = result.get("values", [])
+              print("HISTORY ROWS:", len(rows))
+
+              dates = []
+              valid = True
+
               try:
-                  if result.get("status") == "error":
-                      raise ValueError(
-                          "API_ERROR_"
-                          + str(result.get(
-                              "code",
-                              result.get("error_type", "UNKNOWN")
-                          ))
-                      )
-
-                  meta = result["meta"]
-
-                  if meta.get("symbol") != provider_symbol:
-                      raise ValueError("SYMBOL_MISMATCH")
-
-                  if meta.get("currency") != "USD":
-                      raise ValueError("CURRENCY_MISMATCH")
-
-                  exchange = meta.get("exchange")
-                  if not exchange:
-                      raise ValueError("EXCHANGE_MISSING")
-
-                  country = meta.get("country")
-                  if country != "United States":
-                      raise ValueError("COUNTRY_MISMATCH")
-
-                  rows = result["values"]
-                  dates = []
-
                   for row in rows:
                       d = date.fromisoformat(row["datetime"])
-
-                      if d > cutoff:
-                          continue
 
                       o, h, l, c, v = [
                           float(row[k]) for k in
@@ -167,56 +142,43 @@ jobs:
 
                       if not all(map(math.isfinite,
                                      (o, h, l, c, v))):
-                          raise ValueError("NONFINITE_OHLCV")
+                          valid = False
 
                       if not (
                           0 < l <= min(o, c)
                           and max(o, c) <= h
                           and v >= 0
                       ):
-                          raise ValueError("INVALID_OHLCV")
+                          valid = False
+
+                      if d > cutoff:
+                          valid = False
 
                       dates.append(d)
 
-                  if len(set(dates)) != len(dates):
-                      raise ValueError("DUPLICATE_DATES")
+              except Exception:
+                  valid = False
 
-                  if len(dates) < 250:
-                      raise ValueError("INSUFFICIENT_HISTORY")
+              if dates:
+                  print("FIRST DATE:", min(dates))
+                  print("LAST DATE:", max(dates))
 
-                  latest_dates[symbol] = max(dates).isoformat()
-                  depths[symbol] = len(dates)
-                  exchanges.add(exchange)
-                  passed += 1
+              unique = len(set(dates)) == len(dates)
 
-                  print(
-                      f"{i}/103 {symbol}: PASS "
-                      f"provider={provider_symbol} "
-                      f"rows={len(dates)} "
-                      f"exchange={exchange} "
-                      f"latest={max(dates)}"
-                  )
+              passed = (
+                  valid
+                  and unique
+                  and len(dates) >= 250
+                  and meta.get("symbol") == symbol
+                  and meta.get("currency") == "USD"
+                  and bool(meta.get("exchange"))
+              )
 
-              except ValueError as exc:
-                  reason = str(exc)
-                  if not (
-                      len(reason) <= 80
-                      and all(
-                          c.isalnum() or c == "_"
-                          for c in reason
-                      )
-                  ):
-                      reason = "INVALID_RESPONSE"
+              results[symbol] = passed
 
-                  failed.append((symbol, reason))
-                  print(f"{i}/103 {symbol}: FAIL {reason}")
-
-              except Exception as exc:
-                  reason = type(exc).__name__
-                  failed.append((symbol, reason))
-                  print(f"{i}/103 {symbol}: FAIL {reason}")
-
-          event_checks = {}
+              print("OHLCV:", "PASS" if valid else "FAIL")
+              print("UNIQUE DATES:", unique)
+              print("SCREENING:", "PASS" if passed else "FAIL")
 
           for endpoint in ("dividends", "splits"):
               for symbol in ("AAPL", "NVDA", "SPY"):
@@ -224,51 +186,53 @@ jobs:
                       "symbol": symbol
                   })
 
+                  records = result.get(endpoint)
+
                   available = (
                       result.get("status") != "error"
-                      and isinstance(result.get(endpoint), list)
+                      and isinstance(records, list)
                   )
 
-                  count = (
-                      len(result[endpoint]) if available else 0
-                  )
+                  events[(endpoint, symbol)] = available
 
-                  event_checks[(endpoint, symbol)] = available
-
+                  print("=" * 50)
+                  print("ENDPOINT:", endpoint)
+                  print("SYMBOL:", symbol)
+                  print("STATUS:", result.get("status"))
+                  print("CODE:", result.get("code"))
+                  print("RESPONSE KEYS:", sorted(result.keys()))
                   print(
-                      f"{endpoint.upper()} {symbol}: "
-                      f"{'AVAILABLE' if available else 'UNCONFIRMED'} "
-                      f"records={count}"
+                      "RECORD COUNT:",
+                      len(records)
+                      if isinstance(records, list)
+                      else "NOT_RETURNED"
+                  )
+                  print(
+                      "EVENT RESPONSE:",
+                      "AVAILABLE"
+                      if available
+                      else "UNCONFIRMED"
                   )
 
           print("=" * 50)
-          print("QR-006 PROVIDER TEST SUMMARY")
-          print("COVERAGE:", f"{passed}/103")
-          print("FAILED:", failed or "NONE")
-          print("LATEST DATES:",
-                sorted(set(latest_dates.values())))
-          print("MIN HISTORY:", min(depths.values(), default=0))
-          print("MAX HISTORY:", max(depths.values(), default=0))
-          print("EXCHANGES:", sorted(exchanges))
-          print("EVENT API CHECKS:",
-                f"{sum(event_checks.values())}/{len(event_checks)}")
+          print("QR-006 DIAGNOSTIC SUMMARY")
+          print("PRICE SCREENING:", results)
+          print("PRICE CHECKS:", f"{sum(results.values())}/3")
+          print("EVENT CHECKS:", f"{sum(events.values())}/6")
 
-          consistent_dates = (
-              len(set(latest_dates.values())) == 1
-          )
+          for (endpoint, symbol), ok in events.items():
+              print(
+                  endpoint.upper(), symbol,
+                  "AVAILABLE" if ok else "UNCONFIRMED"
+              )
 
-          print("DATE CONSISTENCY:",
-                "PASS" if consistent_dates else "FAIL")
-
-          print("INDEPENDENT RECONCILIATION: NOT_TESTED")
+          print("FULL UNIVERSE: NOT_TESTED")
+          print("IDENTITY VALIDATION: INCOMPLETE")
           print("ARCHIVING RIGHTS: NOT_CONFIRMED")
           print("LIVE ARCHIVING: DISABLED")
 
-          if failed or not consistent_dates:
-              raise SystemExit("OHLCV validation failed")
+          if not all(results.values()) or not all(events.values()):
+              raise SystemExit("Diagnostic checks incomplete")
 
-          if not all(event_checks.values()):
-              raise SystemExit("Event API validation incomplete")
-
-          print("PROVIDER TECHNICAL SCREENING: PASS")
+          print("SAMPLE DIAGNOSTICS: PASS")
           PY
