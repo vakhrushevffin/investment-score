@@ -1,0 +1,56 @@
+name: QR-006 SEC Corporate Actions Test
+on:
+  workflow_dispatch:
+  push:
+    branches: [qr006-integration]
+    paths: ['.github/workflows/qr006_sec_test.yml']
+permissions:
+  contents: read
+jobs:
+  sec-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: SEC submissions diagnostic
+        env:
+          SEC_CONTACT_EMAIL: ${{ secrets.SEC_CONTACT_EMAIL }}
+        run: |
+          python -u - <<'PY'
+          import os, json, hashlib, re, time
+          from datetime import datetime, timezone
+          from urllib.request import Request, urlopen
+          contact = os.environ.get('SEC_CONTACT_EMAIL', '')
+          if not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', contact):
+              raise SystemExit('Missing valid SEC contact secret')
+          forms = {'8-K','8-K/A','6-K','6-K/A','10-Q','10-K','20-F','40-F','10-12B','10-12B/A','N-CSR','N-CSRS','497','485BPOS'}
+          passed = 0
+          for symbol, cik in [('AAPL',320193),('NVDA',1045810),('HON',773840)]:
+              try:
+                  time.sleep(.5)
+                  url = f'https://data.sec.gov/submissions/CIK{cik:010d}.json'
+                  with urlopen(Request(url, headers={'User-Agent':f'Investment Score Research {contact}','Accept':'application/json'}),timeout=30) as r:
+                      raw = r.read(20_000_001)
+                  observed = datetime.now(timezone.utc)
+                  if len(raw)>20_000_000: raise ValueError('size')
+                  p=json.loads(raw)
+                  if int(p['cik'])!=cik: raise ValueError('CIK')
+                  rows=p['filings']['recent']; keys=('accessionNumber','form','acceptanceDateTime','primaryDocument','items')
+                  if len({len(rows[k]) for k in keys})!=1: raise ValueError('columns')
+                  seen=set(); count=0
+                  for acc,form,accepted,doc,items in zip(*(rows[k] for k in keys)):
+                      if form not in forms: continue
+                      if not re.fullmatch(r'\d{10}-\d{2}-\d{6}',acc) or not re.fullmatch(r'[A-Za-z0-9_.-]+',doc) or doc in ('.','..'): raise ValueError('identity')
+                      t=datetime.fromisoformat(accepted.replace('Z','+00:00'))
+                      if t.utcoffset() is None or t>observed or acc in seen: raise ValueError('timestamp or duplicate')
+                      seen.add(acc); count+=1
+                  if not count: raise ValueError('no candidates')
+                  print(symbol,'PASS', 'CANDIDATES',count,'UTC',observed.isoformat(),'SHA256',hashlib.sha256(raw).hexdigest())
+                  passed+=1
+              except Exception as e:
+                  print(symbol,'FAIL',type(e).__name__,getattr(e,'code',''))
+          print(f'QR006 SEC SUMMARY: {passed}/3; COVERAGE NOT ESTABLISHED; LIVE ARCHIVING DISABLED')
+          if passed!=3: raise SystemExit(1)
+          PY
