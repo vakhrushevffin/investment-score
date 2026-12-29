@@ -1,0 +1,67 @@
+[
+  {
+    "amount": "4",
+    "child": "",
+    "effective": "2020-08-31",
+    "event_id": "AAPL-2020-08-31",
+    "kind": "split",
+    "observed": null,
+    "published": null,
+    "revision": 1,
+    "source": "https://www.sec.gov/Archives/edgar/data/320193/000032019320000060/a8-kexhibit991q3202062.htm",
+    "symbol": "AAPL",
+    "synthetic": false
+  },
+  {
+    "amount": "0.25",
+    "child": "GEV",
+    "effective": "2024-04-02",
+    "event_id": "GE-2024-04-02",
+    "kind": "spinoff",
+    "observed": null,
+    "published": null,
+    "revision": 1,
+    "source": "https://www.gevernova.com/news/articles/ge-vernova-completes-spin",
+    "symbol": "GE",
+    "synthetic": false
+  },
+  {
+    "amount": "0.5",
+    "child": "HONA",
+    "effective": "2026-06-29",
+    "event_id": "HON-2026-06-29-spinoff",
+    "kind": "spinoff",
+    "observed": null,
+    "published": null,
+    "revision": 1,
+    "source": "https://www.honeywell.com/us/en/news/press-releases/2026/06/honeywell-technologies-launches-independent-pure-play-automation-company-following-honeywell-aerospace-spin-off",
+    "symbol": "HON",
+    "synthetic": false
+  },
+  {
+    "amount": "0.5",
+    "child": "",
+    "effective": "2026-06-29",
+    "event_id": "HON-2026-06-29-split",
+    "kind": "split",
+    "observed": null,
+    "published": null,
+    "revision": 1,
+    "source": "https://www.honeywell.com/us/en/news/press-releases/2026/06/honeywell-technologies-launches-independent-pure-play-automation-company-following-honeywell-aerospace-spin-off",
+    "symbol": "HON",
+    "synthetic": false
+  },
+  {
+    "amount": "10",
+    "child": "",
+    "effective": "2024-06-10",
+    "event_id": "NVDA-2024-06-10",
+    "kind": "split",
+    "observed": null,
+    "published": null,
+    "revision": 1,
+    "source": "https://www.sec.gov/Archives/edgar/data/1045810/000104581024000113/nvda-20240522.htm",
+    "symbol": "NVDA",
+    "synthetic": false
+  }
+]

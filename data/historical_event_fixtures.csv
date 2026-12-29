@@ -1,0 +1,4 @@
+symbol,session,kind,amount,child,source,price_basis
+AAPL,2020-08-31,split,4,,https://www.sec.gov/Archives/edgar/data/320193/000032019320000060/a8-kexhibit991q3202062.htm,SYNTHETIC
+NVDA,2024-06-10,split,10,,https://www.sec.gov/Archives/edgar/data/1045810/000104581024000113/nvda-20240522.htm,SYNTHETIC
+GE,2024-04-02,spinoff,0.25,GEV,https://www.gevernova.com/news/articles/ge-vernova-completes-spin,SYNTHETIC
