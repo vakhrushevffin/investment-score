@@ -1,0 +1,91 @@
+name: QR-006 SEC Real Documents Test
+run-name: QR-006 SEC Real Documents v1.0
+on:
+  workflow_dispatch:
+  push:
+    branches: [qr006-integration]
+    paths: ['.github/workflows/qr006_sec_real_documents.yml']
+permissions:
+  contents: read
+jobs:
+  diagnostic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Real documents summary
+        env:
+          SEC_CONTACT_EMAIL: ${{ secrets.SEC_CONTACT_EMAIL }}
+        run: |
+          python -u - <<'PYCODE'
+          import os, re, time, json, hashlib
+          from datetime import datetime, timezone
+          from urllib.request import Request, urlopen
+          """Conservative candidate extraction. Never authorizes live calculations."""
+          import re, hashlib
+          from decimal import Decimal
+          from html.parser import HTMLParser
+          class Plain(HTMLParser):
+              def __init__(self): super().__init__(); self.parts=[]; self.hidden=0
+              def handle_starttag(self,tag,attrs):
+                  if tag in ('script','style'): self.hidden+=1
+              def handle_endtag(self,tag):
+                  if tag in ('script','style'): self.hidden=max(0,self.hidden-1)
+              def handle_data(self,data):
+                  if not self.hidden: self.parts.append(data)
+
+          def extract(raw, filing):
+              p=Plain(); p.feed(raw.decode('utf-8',errors='replace')); text=' '.join(' '.join(p.parts).split())
+              patterns=[('split',r'\b(\d+)[ -]+for[ -]+(\d+)\s+(?:reverse\s+)?(?:stock\s+)?split\b'),('dividend',r'\b(?:cash\s+)?dividend\s+of\s+\$([0-9]+(?:\.[0-9]+)?)\s+per\s+share\b'),('spinoff',r'\b(\d+)\s+shares?\s+of\s+([A-Za-z][A-Za-z .-]{0,60}?)\s+for\s+every\s+(\d+)\s+shares?\b')]
+              out=[]
+              for kind,pattern in patterns:
+                  for m in re.finditer(pattern,text,re.I):
+                      try:
+                          amount=Decimal(m[1])/(Decimal(m[2]) if kind=='split' else Decimal(m[3]) if kind=='spinoff' else Decimal(1))
+                      except ArithmeticError: continue
+                      if amount<=0: continue
+                      out.append(dict(kind=kind,amount=str(amount),child_name=m[2] if kind=='spinoff' else '',evidence=m[0],source=filing['source'],accepted=filing['accepted'],observed=filing['observed'],document_sha256=hashlib.sha256(raw).hexdigest(),effective=None,status='UNVERIFIED',coverage_complete=False))
+              return out
+
+          def stage(registry, cutoff, raw, filing):
+              return {'existing_confirmed':len(registry.asof(cutoff)), 'candidates':extract(raw,filing),'live_enabled':False}
+
+          contact=os.environ['SEC_CONTACT_EMAIL']
+          if not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',contact): raise SystemExit('Invalid contact')
+          def get(url):
+              time.sleep(.5)
+              with urlopen(Request(url,headers={'User-Agent':'Investment Score Research '+contact}),timeout=30) as r: raw=r.read(20_000_001)
+              if len(raw)>20_000_000: raise ValueError('size')
+              return raw,datetime.now(timezone.utc).isoformat()
+          # Recent HON filings around the observed discontinuity; bounded sample, not completeness test.
+          passed=0; total=0; candidates=0
+          for symbol,cik,start,end in [('HON',773840,'2026-06-22','2026-07-02'),('NVDA',1045810,'2024-05-22','2024-06-12'),('AAPL',320193,'2020-07-30','2020-08-31')]:
+              try:
+                  raw,observed=get(f'https://data.sec.gov/submissions/CIK{cik:010d}.json'); p=json.loads(raw)
+                  if int(p['cik'])!=cik: raise ValueError('CIK')
+                  sets=[p['filings']['recent']]
+                  for f in p['filings']['files']:
+                      if f['filingFrom']<=end and f['filingTo']>=start and re.fullmatch(r'CIK\d{10}-submissions-\d+\.json',f['name']):
+                          b,_=get('https://data.sec.gov/submissions/'+f['name']); sets.append(json.loads(b))
+                  selected={}
+                  for rows in sets:
+                      for acc,form,date,accepted,doc in zip(*(rows[k] for k in ('accessionNumber','form','filingDate','acceptanceDateTime','primaryDocument'))):
+                          if start<=date<=end and form in ('8-K','8-K/A','10-Q') and re.fullmatch(r'\d{10}-\d{2}-\d{6}',acc) and re.fullmatch(r'[A-Za-z0-9_.-]+',doc) and doc not in ('.','..'):
+                              selected[acc]=(accepted,doc)
+                  print(symbol,'FILINGS',len(selected),'LIMIT',12)
+                  for acc,(accepted,doc) in sorted(selected.items())[:12]:
+                      url=f'https://www.sec.gov/Archives/edgar/data/{cik}/{acc.replace("-","")}/{doc}'
+                      try:
+                          raw,observed=get(url)
+                          if datetime.fromisoformat(accepted.replace('Z','+00:00'))>datetime.fromisoformat(observed): raise ValueError('future')
+                          found=extract(raw,dict(source=url,accepted=accepted,observed=observed)); total+=1; candidates+=len(found)
+                          print(symbol,acc,'DOCUMENT PASS',hashlib.sha256(raw).hexdigest(),'CANDIDATES',len(found))
+                          for c in found[:20]: print('CANDIDATE',c['kind'],c['amount'],repr(c['evidence']))
+                      except Exception as e: print(symbol,acc,'DOCUMENT FAIL',type(e).__name__,getattr(e,'code',''))
+                  if selected: passed+=1
+              except Exception as e: print(symbol,'FAIL',type(e).__name__,getattr(e,'code',''))
+          print('QR006 REAL DOCUMENT SUMMARY', 'DISCOVERY',passed,'DOCUMENTS',total,'CANDIDATES',candidates,'COVERAGE NOT ESTABLISHED; LIVE ARCHIVING DISABLED')
+          if not total: raise SystemExit(1)
+          PYCODE
