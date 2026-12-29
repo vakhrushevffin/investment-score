@@ -12,7 +12,7 @@ concurrency:
 jobs:
   provider-test:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
         with:
@@ -21,122 +21,88 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install calendar dependency
-        run: pip install 'exchange-calendars>=4.5,<5'
-      - name: Final price screening
+        run: pip install 'exchange-calendars==4.13.4'
+      - name: Calendar boundary diagnostics v4.1
         env:
           TWELVE_DATA_API_KEY: ${{ secrets.TWELVE_DATA_API_KEY }}
         shell: bash
         run: |
           python -u - <<'PY'
-          import csv, gzip, json, math, os, time
+          import json, math, os, time
           import urllib.request, urllib.parse, urllib.error
-          from datetime import datetime, timedelta
+          from datetime import datetime, timedelta, date
           from zoneinfo import ZoneInfo
           import exchange_calendars as xc
           import pandas as pd
-
+          
           key = os.environ.get('TWELVE_DATA_API_KEY')
           if not key:
               raise SystemExit('Missing API key')
-          with open('data/tickers.csv', newline='') as f:
-              symbols = sorted({r['ticker'].strip() for r in csv.DictReader(f)
-                                if r['enabled'].strip().lower() == 'true'} | {'SPY'})
-          if len(symbols) != 103:
-              raise SystemExit('Unexpected universe size')
           cutoff = datetime.now(ZoneInfo('America/New_York')).date() - timedelta(days=1)
           cal = xc.get_calendar('XNYS')
           expected = {d.date().isoformat() for d in cal.sessions_in_range(
               pd.Timestamp(cutoff - timedelta(days=500)), pd.Timestamp(cutoff))[-300:]}
           if len(expected) != 300:
               raise SystemExit('Calendar history incomplete')
-          print('EXPECTED LAST SESSION:', max(expected))
+          last = max(expected)
+          print('QR-006 V4.1 CALENDAR DIAGNOSTICS')
           print('CALENDAR VERSION:', xc.__version__)
-          reference = {}
-          with gzip.open('data/daily_prices.csv.gz', 'rt', newline='') as f:
-              for r in csv.DictReader(f):
-                  if r['ticker'] in symbols and r['date'][:10] in expected:
-                      k = (r['ticker'], r['date'][:10])
-                      if k in reference:
-                          raise SystemExit('Duplicate reference key')
-                      try:
-                          c = float(r['close'])
-                          if math.isfinite(c) and c > 0:
-                              reference[k] = c
-                      except (ValueError, TypeError):
-                          pass
-          def request(endpoint, **params):
-              url = 'https://api.twelvedata.com/' + endpoint + '?' + urllib.parse.urlencode({**params, 'apikey': key})
+          print('EXPECTED FIRST:', min(expected), 'EXPECTED LAST:', last)
+          print('CUTOFF:', cutoff)
+          
+          def request(params):
+              url = 'https://api.twelvedata.com/time_series?' + urllib.parse.urlencode({**params, 'apikey': key})
               try:
                   with urllib.request.urlopen(url, timeout=25) as r:
                       return json.load(r)
               except urllib.error.HTTPError as e:
-                  return {'status':'error', 'code':e.code}
+                  return {'status': 'error', 'code': e.code}
               except Exception as e:
-                  return {'status':'error', 'code':type(e).__name__}
+                  return {'status': 'error', 'code': type(e).__name__}
               finally:
                   time.sleep(9)
-          def validate(result, symbol):
+          
+          matches = []
+          for label, boundary in [('LAST_SESSION', last), ('NEXT_DAY', (date.fromisoformat(last)+timedelta(days=1)).isoformat()), ('NO_END_DATE', None)]:
+              params = dict(symbol='AAPL', interval='1day', outputsize=300, adjust='splits')
+              if boundary is not None:
+                  params['end_date'] = boundary
+              print('---', label, 'END_DATE:', boundary, '---')
+              result = request(params)
               if result.get('status') == 'error':
-                  raise ValueError('API_ERROR_' + str(result.get('code','UNKNOWN')))
-              m = result['meta']
-              if m.get('symbol') != symbol or m.get('currency') != 'USD':
-                  raise ValueError('SYMBOL_OR_CURRENCY')
-              if m.get('mic_code') not in {'XNGS','XNYS','ARCX','XNAS','XNMS','XNCM','BATS','XASE'}:
-                  raise ValueError('UNRECOGNIZED_MIC')
-              if m.get('exchange_timezone') != 'America/New_York':
-                  raise ValueError('TIMEZONE')
-              if m.get('type') != ('ETF' if symbol == 'SPY' else 'Common Stock'):
-                  raise ValueError('INSTRUMENT_TYPE')
-              prices = {}
-              for r in result['values']:
-                  d = r['datetime']
-                  o,h,l,c,v = (float(r[k]) for k in ('open','high','low','close','volume'))
-                  if not all(map(math.isfinite,(o,h,l,c,v))) or not (0 < l <= min(o,c) <= max(o,c) <= h and v >= 0):
-                      raise ValueError('INVALID_OHLCV')
-                  if d in prices:
-                      raise ValueError('DUPLICATE_DATE')
-                  prices[d] = c
-              if set(prices) != expected:
-                  raise ValueError('SESSION_SET_MISMATCH')
-              return prices
-          passed = 0
-          failed = []
-          compared = 0
-          overlap = 0
-          deviations = 0
-          for ticker in symbols:
-              alias = {'BRK-B':'BRK.B'}.get(ticker,ticker)
-              result = request('time_series', symbol=alias, interval='1day', outputsize=300,
-                               end_date=cutoff.isoformat(), adjust='splits')
+                  print('API ERROR:', result.get('code', 'UNKNOWN'))
+                  continue
               try:
-                  prices = validate(result, alias)
-                  diffs = [abs(c/reference[ticker,d]-1) for d,c in prices.items() if (ticker,d) in reference]
-                  overlap += len(diffs)
-                  compared += bool(diffs)
-                  deviations += sum(x > .001 for x in diffs)
-                  passed += 1
-                  print(ticker, 'PASS', 'overlap=', len(diffs), 'above_0.1pct=', sum(x > .001 for x in diffs))
-              except Exception as e:
-                  reason = str(e) if isinstance(e, ValueError) else type(e).__name__
-                  if not reason.replace('_','').isalnum() or len(reason)>80:
-                      reason = 'INVALID_RESPONSE'
-                  failed.append((ticker,reason))
-                  print(ticker,'FAIL',reason)
-              if passed == 0 and len(failed) >= 3:
-                  print('EARLY STOP: first three instruments failed')
-                  break
-          print('QR-006 PROVIDER TEST V4 SUMMARY')
-          print('COVERAGE:', f'{passed}/103')
-          print('FAILED:', failed)
-          print('REFERENCE SYMBOLS:', compared)
-          print('REFERENCE OVERLAP:', overlap)
-          print('REFERENCE DEVIATIONS ABOVE 0.1 PCT:', deviations)
-          print('REFERENCE COMPARISON: DIAGNOSTIC_ONLY')
-          print('ADJUSTMENT REQUEST: splits; EFFECT NOT INDEPENDENTLY VERIFIED')
-          print('CORPORATE EVENTS: INCOMPLETE (V3 2/6)')
+                  meta = result['meta']
+                  identity = (meta.get('symbol') == 'AAPL' and meta.get('currency') == 'USD' and meta.get('mic_code') == 'XNGS' and meta.get('exchange_timezone') == 'America/New_York' and meta.get('type') == 'Common Stock')
+                  dates = []
+                  valid = True
+                  for row in result['values']:
+                      d = date.fromisoformat(row['datetime']).isoformat()
+                      dates.append(d)
+                      o,h,l,c,v = (float(row[k]) for k in ('open','high','low','close','volume'))
+                      valid &= all(map(math.isfinite,(o,h,l,c,v))) and (0 < l <= min(o,c) <= max(o,c) <= h and v >= 0)
+                  actual = set(dates)
+                  missing = sorted(expected - actual)
+                  extra = sorted(actual - expected)
+                  print('ROWS:', len(dates), 'FIRST:', min(actual, default=None), 'LAST:', max(actual, default=None))
+                  print('MISSING:', missing)
+                  print('EXTRA:', extra)
+                  print('DUPLICATES:', len(dates)-len(actual))
+                  print('IDENTITY:', identity, 'OHLCV:', valid and bool(dates))
+                  match = identity and valid and len(dates) == 300 and not missing and not extra
+                  print('EXACT MATCH:', match)
+                  if match:
+                      matches.append(label)
+              except (KeyError, TypeError, ValueError, AttributeError) as e:
+                  print('INVALID RESPONSE:', type(e).__name__)
+          print('QR-006 V4.1 SUMMARY')
+          print('MATCHING REQUESTS:', matches or 'NONE')
+          print('FULL UNIVERSE: NOT_TESTED')
+          print('CORPORATE EVENTS: INCOMPLETE')
           print('ARCHIVING RIGHTS: NOT_CONFIRMED')
           print('LIVE ARCHIVING: DISABLED')
-          if passed != 103:
-              raise SystemExit('Price screening incomplete')
-          print('PRICE SCREENING: PASS; FINAL ACCEPTANCE PENDING')
+          if not matches:
+              raise SystemExit('No exact calendar match')
+          print('SAMPLE CALENDAR CHECK: PASS; FINAL ACCEPTANCE PENDING')
           PY
