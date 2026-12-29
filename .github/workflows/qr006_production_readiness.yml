@@ -1,0 +1,51 @@
+name: QR-006 Production Readiness
+on:
+  push:
+    branches: [qr006-production-readiness]
+    paths:
+      - '.github/workflows/qr006_production_readiness.yml'
+      - 'app.py'
+      - 'ui/qr006_data_quality.py'
+      - 'engine/**'
+      - 'scripts/qr006_test_report.py'
+      - 'tests/**'
+      - 'requirements-qr006-ci.txt'
+      - 'data/qr006_review_queue.jsonl'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: qr006-production-readiness-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  offline:
+    if: github.ref == 'refs/heads/qr006-production-readiness' && github.ref_name != github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install existing dependencies with tested CI constraints
+        run: python -m pip install -r requirements.txt -c requirements-qr006-ci.txt
+      - name: Offline regression and diagnostic report
+        shell: bash
+        run: |
+          set +e
+          python -W "error:The 'generic' unit for NumPy timedelta is deprecated:DeprecationWarning" -m unittest discover -s tests -v > "$RUNNER_TEMP/qr006-unittest.log" 2>&1
+          rc=$?
+          set -e
+          python scripts/qr006_test_report.py --log "$RUNNER_TEMP/qr006-unittest.log" --exit-code "$rc" --out "$RUNNER_TEMP/qr006-test-report" --expected 195
+      - name: Downloadable offline test artifact
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: QR-006-production-readiness-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/qr006-test-report/
+          if-no-files-found: warn
+          retention-days: 7
