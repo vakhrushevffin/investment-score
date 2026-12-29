@@ -12,7 +12,7 @@ concurrency:
 jobs:
   provider-test:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
@@ -22,7 +22,7 @@ jobs:
           python-version: '3.12'
       - name: Install calendar dependency
         run: pip install 'exchange-calendars==4.13.4'
-      - name: Final price screening v4.2
+      - name: Targeted exceptions diagnostics v4.3
         env:
           TWELVE_DATA_API_KEY: ${{ secrets.TWELVE_DATA_API_KEY }}
         shell: bash
@@ -43,7 +43,7 @@ jobs:
                                 if r['enabled'].strip().lower() == 'true'} | {'SPY'})
           if len(symbols) != 103:
               raise SystemExit('Unexpected universe size')
-          cutoff = datetime.now(ZoneInfo('America/New_York')).date() - timedelta(days=1)
+          cutoff = date(2026, 12, 28)  # reproduce v4.2 window
           cal = xc.get_calendar('XNYS')
           expected = {d.date().isoformat() for d in cal.sessions_in_range(
               pd.Timestamp(cutoff - timedelta(days=500)), pd.Timestamp(cutoff))[-300:]}
@@ -87,7 +87,9 @@ jobs:
                   raise ValueError('UNRECOGNIZED_MIC')
               if m.get('exchange_timezone') != 'America/New_York':
                   raise ValueError('TIMEZONE')
-              if m.get('type') != ('ETF' if symbol == 'SPY' else 'Common Stock'):
+              print('META:', symbol, {k: m.get(k) for k in ('symbol','currency','mic_code','type','exchange_timezone')})
+              allowed = {'Common Stock'} if symbol == 'HON' else {'Common Stock', 'REIT', 'Real Estate Investment Trust'}
+              if m.get('type') not in allowed:
                   raise ValueError('INSTRUMENT_TYPE')
               prices = {}
               for r in result['values']:
@@ -104,44 +106,33 @@ jobs:
                   raise ValueError('SESSION_SET_MISMATCH')
               return prices
           passed = 0
-          failed = []
-          compared = 0
-          overlap = 0
-          deviations = 0
-          for ticker in symbols:
-              alias = {'BRK-B':'BRK.B'}.get(ticker,ticker)
-              result = request('time_series', symbol=alias, interval='1day', outputsize=300,
+          for ticker in ('PLD','WELL','HON'):
+              result = request('time_series', symbol=ticker, interval='1day', outputsize=300,
                                end_date=boundary, adjust='splits')
               try:
-                  prices = validate(result, alias)
-                  diffs = [abs(c/reference[ticker,d]-1) for d,c in prices.items() if (ticker,d) in reference]
-                  overlap += len(diffs)
-                  compared += bool(diffs)
-                  deviations += sum(x > .001 for x in diffs)
+                  prices = validate(result, ticker)
+                  ratios = sorted((d, c/reference[ticker,d]) for d,c in prices.items() if (ticker,d) in reference)
+                  bad = [(d,r) for d,r in ratios if abs(r-1) > .001]
+                  print(ticker, 'SCREENING PASS', 'OVERLAP:', len(ratios), 'DEVIATIONS:', len(bad))
+                  if bad:
+                      print('FIRST/LAST DEVIATION:', bad[0][0], bad[-1][0])
+                      print('RATIO MIN/MAX:', min(r for d,r in bad), max(r for d,r in bad))
+                      transitions = [(d, abs(r-1) > .001) for i,(d,r) in enumerate(ratios)
+                                     if i == 0 or (abs(r-1) > .001) != (abs(ratios[i-1][1]-1) > .001)]
+                      print('DEVIATION REGIME TRANSITIONS:', transitions)
+                  if not ratios:
+                      raise ValueError('NO_REFERENCE_OVERLAP')
                   passed += 1
-                  print(ticker, 'PASS', 'overlap=', len(diffs), 'above_0.1pct=', sum(x > .001 for x in diffs))
               except Exception as e:
                   reason = str(e) if isinstance(e, ValueError) else type(e).__name__
-                  if not reason.replace('_','').isalnum() or len(reason)>80:
-                      reason = 'INVALID_RESPONSE'
-                  failed.append((ticker,reason))
-                  print(ticker,'FAIL',reason)
-              if passed == 0 and len(failed) >= 3:
-                  print('EARLY STOP: first three instruments failed')
-                  break
-          print('QR-006 PROVIDER TEST V4.2 SUMMARY')
-          print('COVERAGE:', f'{passed}/103')
-          print('FAILED:', failed)
-          print('NOT TESTED:', 103 - passed - len(failed))
-          print('REFERENCE SYMBOLS:', compared)
-          print('REFERENCE OVERLAP:', overlap)
-          print('REFERENCE DEVIATIONS ABOVE 0.1 PCT:', deviations)
-          print('REFERENCE COMPARISON: DIAGNOSTIC_ONLY')
-          print('ADJUSTMENT REQUEST: splits; EFFECT NOT INDEPENDENTLY VERIFIED')
-          print('CORPORATE EVENTS: INCOMPLETE (V3 2/6)')
+                  print(ticker, 'FAIL', reason if reason.replace('_','').isalnum() and len(reason)<80 else 'INVALID_RESPONSE')
+          print('QR-006 V4.3 SUMMARY')
+          print('TARGETED SCREENING:', f'{passed}/3')
+          print('FULL UNIVERSE: NOT_RETESTED')
+          print('CORPORATE EVENTS: INCOMPLETE')
           print('ARCHIVING RIGHTS: NOT_CONFIRMED')
           print('LIVE ARCHIVING: DISABLED')
-          if passed != 103:
-              raise SystemExit('Price screening incomplete')
-          print('PRICE SCREENING: PASS; FINAL ACCEPTANCE PENDING')
+          if passed != 3:
+              raise SystemExit('Targeted screening incomplete')
+          print('DIAGNOSTICS COMPLETE; FINAL ACCEPTANCE PENDING')
           PY
