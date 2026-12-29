@@ -1,0 +1,179 @@
+# Standalone public-document catalogue. No Companyfacts, prices or scoring.
+name: SEC Public Filing Index Archive 2009-2026
+'on':
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: sec-public-index-archive
+  cancel-in-progress: false
+jobs:
+  catalog:
+    if: ${{ github.event.repository.private == true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Retrieve quarterly EDGAR public indexes
+        env:
+          SEC_CONTACT_EMAIL: ${{ secrets.SEC_CONTACT_EMAIL }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import hashlib, io, json, os, re, time, zipfile
+          from datetime import date, datetime, timezone
+          from pathlib import Path
+          from urllib.error import HTTPError
+          from urllib.request import Request, urlopen
+
+          # This is a public document index, not a financial dataset.
+          BASE = "https://www.sec.gov/Archives/edgar/full-index"
+          HEADER = "CIK|Company Name|Form Type|Date Filed|Filename"
+          MAX_FILE = 16 * 1024 * 1024
+          MAX_TOTAL = 250 * 1024 * 1024
+          OUT = Path("sec-public-catalog")
+          OUT.mkdir(exist_ok=False)
+
+          def sha(raw):
+              return hashlib.sha256(raw).hexdigest()
+
+          def inspect(raw, year, quarter):
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  names = [n for n in z.namelist() if n.lower().endswith("master.idx")]
+                  if len(names) != 1:
+                      raise ValueError("expected_one_master_index")
+                  member = z.getinfo(names[0])
+                  if member.file_size > 150 * 1024 * 1024:
+                      raise ValueError("index_expansion_limit")
+                  if z.testzip() is not None:
+                      raise ValueError("bad_crc")
+                  lines = z.read(member).decode("latin-1").splitlines()
+              header_at = next((i for i,x in enumerate(lines) if x.strip() == HEADER), None)
+              if header_at is None:
+                  raise ValueError("header_missing")
+              rows, invalid, outside = 0, 0, 0
+              first, last = None, None
+              for line in lines[header_at+1:]:
+                  line = line.strip()
+                  if not line or set(line) == {"-"}:
+                      continue
+                  cells = line.split("|")
+                  if len(cells) != 5:
+                      invalid += 1
+                      continue
+                  cik, name, form, filed, path = cells
+                  try:
+                      day = date.fromisoformat(filed)
+                      if not cik.isdigit() or not name or not form or not path.startswith("edgar/data/"):
+                          raise ValueError("invalid fields")
+                  except ValueError:
+                      invalid += 1
+                      continue
+                  rows += 1
+                  outside += int(day.year != year or (day.month-1)//3+1 != quarter)
+                  first = min(first, day) if first else day
+                  last = max(last, day) if last else day
+              if not rows or invalid or outside:
+                  raise ValueError(f"rows={rows};invalid={invalid};outside_quarter={outside}")
+              return {"records": rows, "first_filing_date": str(first),
+                      "last_filing_date": str(last), "crc": "PASS"}
+
+          def fixture():
+              b = io.BytesIO()
+              with zipfile.ZipFile(b, "w") as z:
+                  z.writestr("master.idx", "Synthetic\n"+HEADER+"\n-----\n"
+                             "1|Fictional registrant|10-K|2009-01-02|edgar/data/1/fake.txt\n")
+              raw = b.getvalue()
+              assert inspect(raw, 2009, 1)["records"] == 1
+              try:
+                  inspect(raw, 2009, 2)
+              except ValueError:
+                  pass
+              else:
+                  raise AssertionError("wrong quarter was accepted")
+              try:
+                  inspect(b"not a zip", 2009, 1)
+              except zipfile.BadZipFile:
+                  pass
+              else:
+                  raise AssertionError("invalid archive accepted")
+              print("SYNTHETIC VALIDATION PASS 3/3")
+
+          report = {"scope": "all-issuer public EDGAR quarterly indexes, not full filings",
+                    "expected_quarters": 72, "results": [],
+                    "complete_history_verified": False,
+                    "current_quarter_may_be_partial": True}
+          total = 0
+          paused = False
+          fixture()
+          email = os.environ.get("SEC_CONTACT_EMAIL", "")
+          if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+              report["blocker"] = "MISSING_VALID_CONTACT"
+              paused = True
+
+          for year in range(2009, 2027):
+              for q in range(1, 5):
+                  row = {"year": year, "quarter": q}
+                  if paused:
+                      row["status"] = "NOT_ATTEMPTED"
+                  else:
+                      url = f"{BASE}/{year}/QTR{q}/master.zip"
+                      try:
+                          time.sleep(1.1)
+                          request = Request(url, headers={
+                              "User-Agent": f"Public EDGAR Document Catalogue {email}",
+                              "Accept-Encoding": "identity",
+                              "Accept": "application/zip, application/octet-stream"})
+                          with urlopen(request, timeout=45) as response:
+                              if response.status != 200:
+                                  raise ValueError("unexpected_http_status")
+                              if response.geturl() != url:
+                                  raise ValueError("unexpected_redirect")
+                              raw = response.read(MAX_FILE + 1)
+                          received = datetime.now(timezone.utc).isoformat()
+                          if len(raw) > MAX_FILE or total + len(raw) > MAX_TOTAL:
+                              paused = True
+                              raise ValueError("size_budget_exceeded")
+                          metadata = inspect(raw, year, q)
+                          name = f"{year}_Q{q}_master.zip"
+                          temp = OUT / (name + ".tmp")
+                          temp.write_bytes(raw)
+                          temp.replace(OUT / name)
+                          total += len(raw)
+                          row.update(metadata, status="INDEX_VALIDATED", file=name,
+                                     bytes=len(raw), retrieved_utc=received,
+                                     sha256=sha(raw), url=url)
+                      except HTTPError as exc:
+                          row.update(status="HTTP_ERROR", http_status=exc.code)
+                          if exc.code in {403,429} or exc.code >= 500:
+                              paused = True
+                      except Exception as exc:
+                          row.update(status="ERROR", error_type=type(exc).__name__)
+                          # A malformed response or connectivity error stops the run.
+                          paused = True
+                  report["results"].append(row)
+                  print(year, q, row["status"], flush=True)
+
+          report["validated_quarters"] = sum(r["status"] == "INDEX_VALIDATED"
+                                             for r in report["results"])
+          report["total_index_bytes"] = total
+          report["all_requested_indexes_validated"] = report["validated_quarters"] == 72
+          (OUT/"report.json").write_text(json.dumps(report, indent=2)+"\n", encoding="utf-8")
+          files = sorted(p for p in OUT.iterdir() if p.is_file() and not p.name.endswith(".tmp"))
+          (OUT/"SHA256SUMS").write_text(
+              "".join(f"{sha(p.read_bytes())}  {p.name}\n" for p in files),
+              encoding="utf-8")
+          print(f"INDEX FILES VALIDATED {report['validated_quarters']}/72")
+          print("FULL REPORT CONTENT AND HISTORICAL COMPLETENESS NOT VERIFIED")
+          raise SystemExit(0 if report["all_requested_indexes_validated"] else 1)
+          PY
+      - name: Save validated public indexes and report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sec-public-index-catalog
+          path: |
+            sec-public-catalog/*_master.zip
+            sec-public-catalog/report.json
+            sec-public-catalog/SHA256SUMS
+          if-no-files-found: warn
+          retention-days: 1
