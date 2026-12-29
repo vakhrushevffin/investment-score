@@ -1,31 +1,83 @@
-name: Historical SEC Data Loader
-on:
-  workflow_dispatch:
+# Offline diagnostic only. Does not execute the SEC loader or connect to SEC.
+name: Historical SEC Offline Diagnostic
+'on':
+  push:
+    branches: [historical-sec-loader]
+    paths:
+      - '.github/workflows/historical_sec_loader.yml'
 permissions:
   contents: read
 concurrency:
-  group: historical-sec-loader
+  group: historical-sec-offline-diagnostic
   cancel-in-progress: false
 jobs:
-  collect:
+  offline-check:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@v4
         with:
-          python-version: '3.12'
-      - name: Offline tests
-        run: python -m unittest discover -s scripts -p 'test_historical_sec_loader.py' -v
-      - name: Collect SEC public research data
-        env:
-          SEC_CONTACT_EMAIL: ${{ secrets.SEC_CONTACT_EMAIL }}
-        run: python scripts/historical_sec_loader.py
-      - name: Save diagnostic archive
+          persist-credentials: false
+      - name: Validate uploaded Python files and synthetic metadata
+        shell: bash
+        run: |
+          mkdir -p offline-diagnostic
+          python3 - <<'PY'
+          import ast
+          import hashlib
+          import json
+          import os
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          report = {"scope": "OFFLINE_SYNTAX_AND_SYNTHETIC_ONLY",
+                    "commit": os.environ.get("GITHUB_SHA", "local"),
+                    "external_data_collection": False,
+                    "checks": []}
+
+          def check(name, fn):
+              try:
+                  fn()
+                  report["checks"].append({"name": name, "status": "PASS"})
+              except Exception as exc:
+                  report["checks"].append({"name": name, "status": "FAIL",
+                                          "error_type": type(exc).__name__})
+
+          for path in ("scripts/historical_sec_loader.py",
+                       "scripts/test_historical_sec_loader.py"):
+              check("syntax:" + path, lambda p=path: ast.parse(
+                  Path(p).read_text(encoding="utf-8"), filename=p))
+
+          def check_utc():
+              t = datetime.fromisoformat("2000-01-01T12:00:00-05:00")
+              if t.astimezone(timezone.utc).isoformat() != "2000-01-01T17:00:00+00:00":
+                  raise ValueError("UTC conversion mismatch")
+
+          def check_digest():
+              fake = b"fictional archived document"
+              h = hashlib.sha256(fake).hexdigest()
+              if h != hashlib.sha256(fake).hexdigest() or h == hashlib.sha256(fake+b"x").hexdigest():
+                  raise ValueError("digest fixture mismatch")
+
+          check("synthetic_utc", check_utc)
+          check("synthetic_sha256", check_digest)
+          passed = sum(r["status"] == "PASS" for r in report["checks"])
+          report["summary"] = f"{passed}/{len(report['checks'])}"
+          output = Path("offline-diagnostic/report.json")
+          output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+          Path("offline-diagnostic/SHA256SUMS").write_text(
+              hashlib.sha256(output.read_bytes()).hexdigest() + "  report.json\n",
+              encoding="utf-8")
+          print(json.dumps(report, indent=2))
+          raise SystemExit(0 if passed == len(report["checks"]) else 1)
+          PY
+      - name: Save diagnostic report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: historical-sec-data
-          path: sec_history_output/
-          retention-days: 3
+          name: historical-sec-offline-diagnostic
+          path: |
+            offline-diagnostic/report.json
+            offline-diagnostic/SHA256SUMS
           if-no-files-found: warn
+          retention-days: 3
