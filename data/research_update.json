@@ -2,16 +2,16 @@
   "result": "PASS",
   "appended_rows": 104,
   "revised_rows": 0,
-  "baseline_rows": 790326,
-  "candidate_rows": 790430,
-  "latest_completed": "2026-12-29",
-  "source_ledger_sha256": "dc72834669b6676ffeff46b1d3527d426fc11e5f4aac5dd058ba7353d4654ab1",
-  "qqq_date": "2026-12-29",
-  "success_utc": "2026-12-30T10:25:32.662519+00:00",
-  "source_archive_sha256": "067acfdeb9d57b75bcf1ad62cf22a981640027c346c9706310ee4fcef594e78f",
+  "baseline_rows": 790430,
+  "candidate_rows": 790534,
+  "latest_completed": "2026-12-30",
+  "source_ledger_sha256": "5f13e82006a8933f92809c16b8c5384e3aa2701a9b39223841333dff5ead9dea",
+  "qqq_date": "2026-12-30",
+  "success_utc": "2026-12-31T10:20:49.677341+00:00",
+  "source_archive_sha256": "06115ff6d38a5c4633928baa531bf199292f21ca960d738578ceb8b993738312",
   "files": {
-    "daily_prices.csv.gz": "06115ff6d38a5c4633928baa531bf199292f21ca960d738578ceb8b993738312",
-    "sma_strategy_ledger.jsonl": "5f13e82006a8933f92809c16b8c5384e3aa2701a9b39223841333dff5ead9dea"
+    "daily_prices.csv.gz": "c8410ba7616a28d8fa095ce5a0391ddc05ed39c8af36dbb70b296b6117c7066a",
+    "sma_strategy_ledger.jsonl": "5dbb1c9b979637dc30634e5d626f1700bdf54a41ba28b28fe86e3f2638159f74"
   },
-  "source_strategy_sha256": "7275e020adc5eee9b66b52cac409e5222409a01eb799aa36a30136726a958440"
+  "source_strategy_sha256": "988777c0069ac6dbdf43d8b4d3c34b92e2e4039705b3858e321af170a0eec739"
 }
